@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<link rel="icon" type="image/png" href="/assets/favicon.png">
+<title>Gerador de Descrição</title>
+<link rel="stylesheet" href="/assets/styles.css">
+<script src="/assets/theme.js"></script>
+<style>
+  .instructions {
+    background: rgba(255, 255, 255, 0.05);
+    border-left: 4px solid #00bc8c;
+    padding: 10px 15px;
+    margin-bottom: 20px;
+    border-radius: 4px;
+    text-align: left;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .instructions ul {
+    margin: 5px 0 0 20px;
+    padding: 0;
+  }
+  .input-group {
+    margin-bottom: 15px;
+  }
+  .maker-box {
+    background: rgba(0, 188, 140, 0.1);
+    border: 1px solid #00bc8c;
+    padding: 10px;
+    margin-top: 10px;
+    border-radius: 4px;
+    text-align: left;
+    font-size: 14px;
+  }
+  .maker-title {
+    color: #00bc8c;
+    font-weight: bold;
+    margin-bottom: 5px;
+    display: block;
+  }
+</style>
+</head>
+
+<body>
+
+<div class="container">
+  <div class="card">
+    <div id="navbar"></div>
+    <h1>📜 Gerador de Descrição</h1>
+
+    <div class="instructions">
+      <strong>💡 Como preencher:</strong>
+      <ul>
+        <li><strong>Nome do Main:</strong> Obrigatório. É o seu personagem principal (deve ser de Ourobra).</li>
+        <li><strong>Makers (Opcional):</strong> Se tiver personagens secundários, separe-os por vírgula. Todos devem ser de Ourobra e serão validados.</li>
+      </ul>
+    </div>
+
+    <div class="input-group">
+      <input id="charName" placeholder="Nome do personagem principal (Main)" style="width: 100%; box-sizing: border-box;"><br>
+    </div>
+    
+    <div class="input-group">
+      <input id="makersNames" placeholder="Makers (Ex: Nome Um, Nome Dois) - Opcional" style="width: 100%; box-sizing: border-box;"><br>
+    </div>
+
+    <button onclick="generate()">Validar e Gerar</button>
+
+    <div id="info"></div>
+
+    <textarea id="result" readonly></textarea><br>
+    <button onclick="copy()">Copiar</button>
+
+  </div>
+</div>
+
+<script>
+async function generate() {
+  const characterName = document.getElementById('charName').value;
+  const makers = document.getElementById('makersNames').value;
+
+  const res = await fetch('/api/description/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ characterName, makers })
+  });
+
+  const data = await res.json();
+
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+
+  // Monta o HTML do Main Character
+  let infoHtml = `
+    <h3>👤 Main Character</h3>
+    <b>Nome:</b> ${data.character.name}<br>
+    <b>Level:</b> ${data.character.level}<br>
+    <b>Vocação:</b> ${data.character.vocation}<br>
+    <b>Guild:</b> ${data.character.guild || 'Sem guild'}<br>
+  `;
+
+  // Se retornou dados dos makers, renderiza as informações de cada um deles
+  if (data.makers && data.makers.length > 0) {
+    infoHtml += `<br><h3>👥 Makers Validados</h3>`;
+    data.makers.forEach(maker => {
+      infoHtml += `
+        <div class="maker-box">
+          <span class="maker-title">⚔️ ${maker.name}</span>
+          <b>Level:</b> ${maker.level}<br>
+          <b>Vocação:</b> ${maker.vocation}<br>
+          <b>Guild:</b> ${maker.guild}
+        </div>
+      `;
+    });
+  }
+
+  document.getElementById('info').innerHTML = infoHtml;
+  document.getElementById('result').value = data.description;
+}
+
+function copy() {
+  const textarea = document.getElementById('result');
+  textarea.select();
+  document.execCommand("copy");
+  alert("Copiado!");
+}
+</script>
+<script src="/assets/navbar.js"></script>
+<script src="/assets/theme.js"></script>
+</body>
+</html>

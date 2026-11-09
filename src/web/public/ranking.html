@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>📅 Ranking Mensal</title>
+<link rel="stylesheet" href="/assets/styles.css">
+<link rel="icon" href="/assets/favicon.png">
+</head>
+<body>
+
+<div class="overlay"></div>
+<div id="navbar"></div>
+
+<div class="container">
+
+<h1>📅 Ranking Mensal</h1>
+
+<div class="ranking-grid">
+
+  <div class="card">
+    <h3>📈 Quem Mais Upou</h3>
+    <ul id="levelList">
+      <li class="loading">⏳ Carregando...</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h3>💀 Mais Mortes</h3>
+    <ul id="deathList">
+      <li class="loading">⏳ Carregando...</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h3>✨ Últimos Level Ups</h3>
+    <ul id="recentLevelUps">
+      <li class="loading">⏳ Carregando...</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h3>📊 Exp do Dia Anterior</h3>
+    <small id="expDates" style="display:block; margin-bottom:10px; color:#666;"></small>
+    <ul id="expList">
+      <li class="loading">⏳ Carregando...</li>
+    </ul>
+  </div>
+
+</div>
+
+</div>
+
+<script src="/assets/navbar.js"></script>
+
+<script>
+function getColor(type) {
+  return type === 'enemy' ? '#ff4444' : (type === 'friend' ? '#00ff00' : '#fff');
+}
+
+function formatExp(val) {
+  if (val === 0) return '0';
+  const isPositive = val >= 0;
+  const abs = Math.abs(val);
+
+  let formatted = '';
+  if (abs >= 1000000) {
+    formatted = (abs / 1000000).toFixed(2) + 'kk';
+  } else if (abs >= 1000) {
+    formatted = (abs / 1000).toFixed(1) + 'k';
+  } else {
+    formatted = abs.toString();
+  }
+
+  return `${isPositive ? '+' : '-'}${formatted}`;
+}
+
+async function loadRanking() {
+  try {
+    const res = await fetch('/api/public/ranking-monthly');
+    const data = await res.json();
+
+    const levelList = document.getElementById('levelList');
+    const deathList = document.getElementById('deathList');
+    const recentList = document.getElementById('recentLevelUps');
+    const expList = document.getElementById('expList');
+    const expDates = document.getElementById('expDates');
+
+    levelList.innerHTML = '';
+    deathList.innerHTML = '';
+    recentList.innerHTML = '';
+    expList.innerHTML = '';
+
+    // 1) QUEM MAIS UPOU
+    if (data.levelRanking && data.levelRanking.length > 0) {
+      data.levelRanking.slice(0,10).forEach((p, i) => {
+        levelList.innerHTML += `
+          <li>
+            <span style="color:#444">#${i+1}</span>
+            <a href="https://www.tibia.com/community/?name=${encodeURIComponent(p.name)}" target="_blank" style="color:${getColor(p.type)}; text-decoration:none; font-weight:bold;">
+              ${p.name}
+            </a>
+            <small style="color:#666">+${p.totalGain}</small>
+          </li>`;
+      });
+    } else {
+      levelList.innerHTML = '<li>Sem level ups no mês.</li>';
+    }
+
+    // 2) MAIS MORTES
+    if (data.deathRanking && data.deathRanking.length > 0) {
+      data.deathRanking.slice(0,10).forEach((p, i) => {
+        deathList.innerHTML += `
+          <li>
+            <span style="color:#444">#${i+1}</span>
+            <a href="https://www.tibia.com/community/?name=${encodeURIComponent(p.name)}" target="_blank" style="color:${getColor(p.type)}; text-decoration:none; font-weight:bold;">
+              ${p.name}
+            </a>
+            <small style="color:#666">${p.deaths}</small>
+          </li>`;
+      });
+    } else {
+      deathList.innerHTML = '<li>Sem mortes no mês.</li>';
+    }
+
+    // 3) ÚLTIMOS LEVEL UPS
+    if (data.recentLevelUps && data.recentLevelUps.length > 0) {
+      data.recentLevelUps.forEach(entry => {
+        recentList.innerHTML += `
+          <li style="margin-bottom:5px;">
+            <span style="color:#666">✨</span>
+            <a href="https://www.tibia.com/community/?name=${encodeURIComponent(entry.name)}" target="_blank" style="color:${getColor(entry.type)}; text-decoration:none; font-weight:bold;">
+              ${entry.name}
+            </a>
+            <span style="color:#fff; font-size:0.85rem;">(Lv ${entry.level})</span>
+          </li>`;
+      });
+    } else {
+      recentList.innerHTML = '<li>Nenhum registro recente.</li>';
+    }
+
+    // 4) EXP DO DIA ANTERIOR
+    if (data.expDates) {
+      expDates.innerText = `${data.expDates.previous} → ${data.expDates.latest}`;
+    } else {
+      expDates.innerText = 'Aguardando 2 snapshots para comparar.';
+    }
+
+    if (data.expRanking && data.expRanking.length > 0) {
+      data.expRanking.slice(0,10).forEach((entry, i) => {
+        const expColor = entry.expDiff >= 0 ? '#00ff00' : '#ff4444';
+        const rankText = entry.rankDiff > 0
+          ? ` • Rank +${entry.rankDiff}`
+          : entry.rankDiff < 0
+            ? ` • Rank ${entry.rankDiff}`
+            : '';
+
+        const levelText = entry.levelDiff > 0
+          ? ` • Lv +${entry.levelDiff}`
+          : entry.levelDiff < 0
+            ? ` • Lv ${entry.levelDiff}`
+            : '';
+
+        expList.innerHTML += `
+          <li style="margin-bottom:6px;">
+            <span style="color:#444">#${i+1}</span>
+            <a href="https://www.tibia.com/community/?name=${encodeURIComponent(entry.name)}" target="_blank" style="color:${getColor(entry.type)}; text-decoration:none; font-weight:bold;">
+              ${entry.name}
+            </a>
+            <span style="color:${expColor}; font-weight:bold;">${formatExp(entry.expDiff)}</span>
+            <small style="color:#666;">${rankText}${levelText}</small>
+          </li>`;
+      });
+    } else {
+      expList.innerHTML = '<li>Sem dados de exp comparáveis ainda.</li>';
+    }
+
+  } catch (e) {
+    console.log('Erro ao carregar ranking');
+  }
+}
+
+loadRanking();
+</script>
+
+</body>
+</html>

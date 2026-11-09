@@ -1,0 +1,51 @@
+{
+  "name": "carlin-backend",
+  "version": "0.0.1",
+  "description": "TS3 BOT",
+  "main": "server.js",
+  "private": true,
+  "scripts": {
+    "lint": "eslint .",
+    "ts3-start": "babel-node -r ./node_modules/dotenv/config.js ./src/scripts/start",
+    "ts3-setup": "babel-node -r ./node_modules/dotenv/config.js ./src/scripts/setup",
+    "ts3-restart": "babel-node -r ./node_modules/dotenv/config.js ./src/scripts/restart"
+  },
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "@babel/cli": "^7.4.3",
+    "@babel/core": "^7.4.3",
+    "@babel/node": "^7.2.2",
+    "@babel/plugin-transform-async-to-generator": "^7.4.0",
+    "@babel/preset-env": "^7.4.3",
+    "babel-plugin-module-resolver": "^3.2.0",
+    "dotenv": "^8.2.0",
+    "eslint": "^5.16.0",
+    "morgan": "^1.9.1",
+    "nodemon": "^1.18.11",
+    "ora": "^3.4.0"
+  },
+  "dependencies": {
+    "axios": "^0.19.2",
+    "bcrypt": "^6.0.0",
+    "cheerio": "^1.1.0",
+    "cors": "^2.8.6",
+    "express": "^4.16.4",
+    "express-basic-auth": "^1.2.1",
+    "express-rate-limit": "^8.7.3",
+    "express-session": "^1.19.0",
+    "helmet": "^8.3.0",
+    "lodash": "^4.17.19",
+    "moment": "^2.24.0",
+    "moment-timezone": "^0.6.6",
+    "mongoose": "^5.7.5",
+    "multer": "^2.5.0",
+    "node-cron": "^2.0.3",
+    "playwright": "^1.59.1",
+    "puppeteer": "^24.43.1",
+    "puppeteer-extra": "^3.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2",
+    "request": "^2.88.0",
+    "ts3-nodejs-library": "^2.0.2"
+  }
+}

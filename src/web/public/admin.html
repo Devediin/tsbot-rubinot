@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<link rel="icon" type="image/png" href="/assets/favicon.png">
+<title>Painel de Administração - Ícones</title>
+<link rel="stylesheet" href="/assets/styles.css">
+<script src="/assets/theme.js"></script>
+<style>
+  .instructions {
+    background: rgba(255, 255, 255, 0.05);
+    border-left: 4px solid #3498db;
+    padding: 10px 15px;
+    margin-bottom: 20px;
+    border-radius: 4px;
+    text-align: left;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .input-group {
+    margin-bottom: 15px;
+  }
+</style>
+</head>
+
+<body>
+
+<div class="container">
+  <div class="card">
+    <div id="navbar"></div>
+    <h1>📁 Upload de Ícone para o TeamSpeak</h1>
+    
+    <div class="instructions">
+      <strong>Como usar:</strong> Abra a lista de ícones no seu TS Client, tente upar o ícone e veja qual ID numérico aparece no erro do chat. Digite apenas os números abaixo.
+    </div>
+    
+    <div class="input-group">
+      <input type="number" id="iconId" placeholder="ID do Ícone (Ex: 2832250081)" style="width: 100%; box-sizing: border-box;">
+    </div>
+    <div class="input-group">
+      <input type="file" id="iconFile" accept=".png" style="width: 100%; box-sizing: border-box;">
+    </div>
+    <button onclick="uploadIcon()" style="background-color: #3498db; width: 100%;">Enviar para a VPS</button>
+  </div>
+</div>
+
+<script>
+async function uploadIcon() {
+  const iconId = document.getElementById('iconId').value;
+  const fileInput = document.getElementById('iconFile');
+
+  if (!iconId || !fileInput.files[0]) {
+    alert('Preencha o ID do ícone e selecione o arquivo .png');
+    return;
+  }
+
+  const formData = new FormData();
+  formData.append('iconId', iconId);
+  formData.append('iconFile', fileInput.files[0]);
+
+  try {
+    // Alvo atualizado para a nova rota isolada
+    const res = await fetch('/api/icons/upload', {
+      method: 'POST',
+      body: formData
+    });
+
+    if (res.status === 401) {
+      alert('Acesso negado. Login incorreto.');
+      return;
+    }
+
+    const data = await res.json();
+
+    if (data.error) {
+      alert('Erro: ' + data.error);
+    } else {
+      alert(data.message);
+      document.getElementById('iconId').value = '';
+      fileInput.value = '';
+    }
+  } catch (err) {
+    alert('Erro ao enviar arquivo para o servidor.');
+  }
+}
+</script>
+<script src="/assets/navbar.js"></script>
+<script src="/assets/theme.js"></script>
+</body>
+</html>

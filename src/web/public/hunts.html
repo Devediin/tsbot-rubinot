@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<link rel="icon" type="image/png" href="/assets/favicon.png">
+<title>🏹 Hunt Tracker</title>
+<link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+
+<div class="overlay"></div>
+<div id="navbar"></div>
+
+<div class="container">
+  <h1>🏹 Hunt Tracker</h1>
+  <div id="huntList">
+    <p style="text-align:center; color:#666;">⏳ Carregando...</p>
+  </div>
+</div>
+
+<script src="/assets/navbar.js"></script>
+<script src="/assets/theme.js"></script>
+
+<script>
+function formatK(val) {
+  if (!val || val === 0) return '0 gp';
+  if (val >= 1000000) return (val / 1000000).toFixed(2) + 'kk';
+  if (val >= 1000) return (val / 1000).toFixed(1) + 'k';
+  return val + ' gp';
+}
+
+async function loadHunts() {
+  try {
+    const res = await fetch('/api/public/hunts');
+    const data = await res.json();
+    const container = document.getElementById('huntList');
+
+    if (!data.hunts || data.hunts.length === 0) {
+      container.innerHTML = '<p style="text-align:center; color:#666;">Nenhuma hunt registrada ainda.</p>';
+      return;
+    }
+
+    container.innerHTML = data.hunts.map((hunt, i) => {
+      const date = new Date(hunt.createdAt).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+      const time = new Date(hunt.createdAt).toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' });
+      const profitColor = hunt.totalProfit >= 0 ? '#00ff00' : '#ff4444';
+
+      return `
+        <div class="card" style="margin-bottom: 15px; border-left: 4px solid ${profitColor};">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+            <div>
+              <span style="font-size: 1.2rem; font-weight: bold; color: #fff;">🏹 ${hunt.name}</span>
+              <span style="color: #555; font-size: 0.8rem; margin-left: 10px;">#${data.hunts.length - i}</span>
+            </div>
+            <span style="color: #666; font-size: 0.8rem;">${date} às ${time}</span>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-bottom: 10px;">
+            <div style="text-align: center;">
+              <small style="color: #888;">💰 Total</small><br>
+              <b style="color: ${profitColor}; font-size: 1.1rem;">${formatK(hunt.totalProfit)}</b>
+            </div>
+            <div style="text-align: center;">
+              <small style="color: #888;">👤 Cada um</small><br>
+              <b style="color: #fff;">${formatK(hunt.perPlayer)}</b>
+            </div>
+            <div style="text-align: center;">
+              <small style="color: #888;">⏱️ Duração</small><br>
+              <b style="color: #fff;">${hunt.duration}</b>
+            </div>
+          </div>
+
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <div style="color: #aaa; font-size: 0.85rem;">
+              👥 ${hunt.participants.join(', ')}
+            </div>
+            <div style="color: #444; font-size: 0.75rem;">
+              por ${hunt.submittedBy}
+            </div>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+  } catch (e) {
+    console.error('Erro carregando hunts:', e);
+  }
+}
+
+loadHunts();
+</script>
+</body>
+</html>

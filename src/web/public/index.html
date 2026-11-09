@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<link rel="icon" type="image/png" href="/assets/favicon.png">
+<title>SPK Team - Ourobra</title>
+<link rel="stylesheet" href="/assets/styles.css">
+<style>
+  /* Ajuste para as imagens ficarem centralizadas e nítidas */
+  .status-img {
+    height: 64px; 
+    width: auto;
+    image-rendering: pixelated; /* Mantém a nitidez de GIFs do Tibia */
+    margin-bottom: 10px;
+  }
+  .status-flex {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    min-height: 100px;
+  }
+</style>
+</head>
+<body>
+
+<div class="overlay"></div>
+<div id="navbar"></div>
+
+<div class="container">
+
+  <!-- HERO -->
+  <section class="hero">
+    <h1>⚔️ SPK TEAM ⚔️</h1>
+    <p class="subtitle">Ourobra • Portal Oficial do Time</p>
+    <div class="hero-buttons">
+      <a href="ts3server://ts-spkteam.duckdns.org?port=9987" class="main-btn">🎧 Entrar no TeamSpeak</a>
+      <a href="/dashboard" class="secondary-btn">📊 Ver Dashboard</a>
+      <a href="/tools" class="secondary-btn">💰 Loot Split</a>
+    </div>
+  </section>
+
+  <!-- DESTAQUES -->
+  <section class="highlight-grid">
+    <div class="card highlight-card">
+      <h2>🏆 Player do Mês</h2>
+      <p id="playerOfMonth">⏳ Carregando...</p>
+    </div>
+    <div class="card highlight-card">
+      <h2>💀 Tragédia do Mês</h2>
+      <p id="tragedyOfMonth">⏳ Carregando...</p>
+    </div>
+  </section>
+
+  <!-- STATUS GRID -->
+  <section class="status-grid">
+    <div class="status-card">
+      <h3>🌍 Servidor</h3>
+      <p id="serverName">Carregando...</p>
+    </div>
+    <div class="status-card">
+      <h3>🐉 Boosted Creature</h3>
+      <div id="boostedCreature" class="status-flex">⏳...</div>
+    </div>
+    <div class="status-card">
+      <h3>👹 Boosted Boss</h3>
+      <div id="boostedBoss" class="status-flex">⏳...</div>
+    </div>
+    <div class="status-card">
+      <h3>👑 Dream Courts</h3>
+      <div id="dreamBoss" class="status-flex">⏳...</div>
+    </div>
+    <div class="status-card">
+      <h3>🎭 Tibiadrome</h3>
+      <p id="tibiadromeInfo">Carregando...</p>
+    </div>
+    <div class="status-card">
+      <h3>🧞 Yasir</h3>
+      <p id="yasirStatus">Carregando...</p>
+    </div>
+  </section>
+
+  <!-- DAILY + LIVE -->
+  <section class="main-grid">
+    <div class="card daily-card">
+      <h2>📅 Daily Info</h2>
+      <div style="margin-bottom: 15px;">
+        <h3>🧳 Rashid</h3>
+        <p id="rashidCity" style="font-weight: bold; color: #fff;"></p>
+      </div>
+      <div id="worldChangesContainer" style="display: none; border-top: 1px solid #333; padding-top: 15px;">
+        <h3 style="margin-bottom: 10px; color: #888; font-size: 0.9rem; text-transform: uppercase;">🌍 World Changes Ativas</h3>
+        <div id="worldChangesList"></div>
+      </div>
+      <small id="updatedAt" style="display: block; margin-top: 20px; color: #444;"></small>
+    </div>
+
+    <div class="card">
+      <h2 id="liveTitle">🔴 LIVE OFFLINE</h2>
+      <div id="liveContent"></div>
+    </div>
+  </section>
+
+</div>
+
+<script src="/assets/navbar.js"></script>
+<script src="/assets/theme.js"></script>
+
+<script>
+async function loadDaily() {
+  try {
+    const res = await fetch('/api/public/daily');
+    const data = await res.json();
+    if (!data || !data.server) return;
+
+    document.getElementById('serverName').innerText = data.server.name;
+    document.getElementById('rashidCity').innerText = data.rashid.city;
+    document.getElementById('yasirStatus').innerText = data.yasir.active ? '🟢 Disponível hoje' : '🔴 Não ativo hoje';
+    document.getElementById('updatedAt').innerText = `Atualizado em ${data.updatedAt}`;
+    const drome = data.tibiadrome;
+    document.getElementById('tibiadromeInfo').innerHTML = `
+      <div style="font-size: 1.5rem; font-weight: 900; color: #fff;">#${drome.number}</div>
+      <div style="font-size: 0.75rem; color: #888; margin-top: 5px;">
+        📅 ${drome.start} (${drome.startLabel})
+      </div>
+      <div style="font-size: 0.75rem; color: #888;">
+        🏁 ${drome.end} (${drome.endLabel})
+      </div>
+    `;
+
+    // Creature Boosted com Fallback
+    document.getElementById('boostedCreature').innerHTML = `
+      <img src="${data.boosted.creatureImg}" class="status-img" onerror="this.src='${data.boosted.creatureFallback}'; this.onerror=null;">
+      <span style="color:#0f0; font-weight:bold;">${data.boosted.creature}</span>`;
+
+    // Boss Boosted com Fallback
+    document.getElementById('boostedBoss').innerHTML = `
+      <img src="${data.boosted.bossImg}" class="status-img" onerror="this.src='${data.boosted.bossFallback}'; this.onerror=null;">
+      <span style="color:#f44; font-weight:bold;">${data.boosted.boss}</span>`;
+
+    // Dream Boss
+    document.getElementById('dreamBoss').innerHTML = `
+      <img src="${data.dreamCourts.image}" class="status-img" onerror="this.style.opacity='0'">
+      <span style="font-weight:bold;">${data.dreamCourts.boss}</span>`;
+
+    // World Changes
+    const wcContainer = document.getElementById('worldChangesContainer');
+    const wcList = document.getElementById('worldChangesList');
+    if (data.worldChanges && data.worldChanges.length > 0) {
+      wcContainer.style.display = 'block';
+      wcList.innerHTML = data.worldChanges.map(wc => `
+        <div style="margin-bottom: 10px; text-align: left; padding-left: 10px; border-left: 2px solid #f00;">
+          <b style="color: #fff; font-size: 0.85rem;">${wc.name}</b><br>
+          <small style="color: #666;">📍 ${wc.loc}</small>
+        </div>`).join('');
+    }
+  } catch (e) { console.error('Erro loadDaily:', e); }
+}
+
+async function loadLive() {
+  try {
+    const res = await fetch('/api/public/live');
+    const data = await res.json();
+    const liveTitle = document.getElementById('liveTitle');
+    const liveContent = document.getElementById('liveContent');
+    const channel = "ediintv";
+
+    // Verificação de live (aceita true booleano ou string)
+    if (data.live == true || data.live == "true") {
+      liveTitle.innerHTML = `🟢 AO VIVO AGORA`;
+      liveContent.innerHTML = `<div class="live-wrapper"><iframe src="https://player.twitch.tv/?channel=${channel}&parent=spkteam.duckdns.org&muted=false" height="360" width="100%" allowfullscreen="true"></iframe></div>`;
+    } else {
+      liveTitle.innerHTML = '🔴 LIVE OFFLINE';
+      liveContent.innerHTML = `<img src="https://static-cdn.jtvnw.net/previews-ttv/live_user_${channel}-640x360.jpg" style="width:100%; border-radius:10px;"/>`;
+    }
+  } catch (e) { console.error('Erro loadLive:', e); }
+}
+
+async function loadHighlights() {
+  try {
+    const res = await fetch('/api/public/ranking-monthly');
+    const data = await res.json();
+    if (data.levelRanking && data.levelRanking.length > 0) {
+      const top = data.levelRanking[0];
+      document.getElementById('playerOfMonth').innerHTML = `🏆 <a href="https://www.tibia.com/community/?name=${encodeURIComponent(top.name)}" target="_blank" style="color:#0f0; text-decoration:none;">${top.name}</a> — +${top.totalGain} lvls`;
+    }
+    if (data.deathRanking && data.deathRanking.length > 0) {
+      const topDeath = data.deathRanking[0];
+      document.getElementById('tragedyOfMonth').innerHTML = `💀 <a href="https://www.tibia.com/community/?name=${encodeURIComponent(topDeath.name)}" target="_blank" style="color:#f44; text-decoration:none;">${topDeath.name}</a> — ${topDeath.deaths} mortes`;
+    }
+  } catch (e) { console.error('Erro loadHighlights:', e); }
+}
+
+loadDaily();
+loadLive();
+loadHighlights();
+setInterval(loadLive, 60000); // Checa live a cada 1 min
+</script>
+</body>
+</html>
