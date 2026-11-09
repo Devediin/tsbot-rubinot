@@ -12,13 +12,19 @@ const startServer = async () => {
     
     await initServer();
 
-    const { MONGO_URL, MONGO_DB_NAME } = process.env;
+    const { MONGO_URL, MONGO_DB_NAME, WORLD_NAME } = process.env;
+
+    // Aviso de segurança visual para garantir que não estamos no banco do Global
+    console.log('\n======================================================');
+    console.log(`🌍 INICIANDO BOT PARA O MUNDO: ${WORLD_NAME || 'Desconhecido'}`);
+    console.log(`🛡️ BANCO DE DADOS ISOLADO: ${MONGO_DB_NAME}`);
+    console.log('======================================================\n');
 
     mongoose.connect(`${MONGO_URL}/${MONGO_DB_NAME}`, { useNewUrlParser: true, useUnifiedTopology: true }, async (error) => {
       if (error) {
-        spinner.fail('There was some error starting the server');
+        spinner.fail(`There was some error starting the server: ${error.message}`);
       } else {
-        spinner.succeed('Server running!, happy hunting');
+        spinner.succeed(`Server running on database ${MONGO_DB_NAME}! Happy hunting!`);
       }
     });
 
