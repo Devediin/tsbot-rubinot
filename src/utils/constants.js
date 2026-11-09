@@ -6,7 +6,7 @@ import { parseLootSession } from '../utils/lootSplit.js';
 export const ADMIN_GROUP_NAME = 'Bot Admin';
 export const MODERATOR_GROUP_NAME = 'Bot Moderator';
 
-export const BOT_NAME = 'NiideHelper';
+export const BOT_NAME = 'Rubinot TS BOT';
 
 export const VOCATIONS_ICONS = {
   'http://forums.xenobot.net/images/icons/icon4.png': 'None',
@@ -21,7 +21,7 @@ export const INITIAL_CHANNELS = [{
   name: '[*cspacer]▂',
 }, {
   type: 'spacer',
-  name: '[cspacer]* * * NiideHelp TS BOT * * *',
+  name: '[cspacer]* * * Rubinot TS BOT * * *',
 }, {
   type: 'spacer',
   name: '[*cspacer]▂▂',
