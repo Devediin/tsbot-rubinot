@@ -1,34 +1,69 @@
-import axios from 'axios';
 import moment from 'moment';
+import puppeteer from 'puppeteer-extra';
+import StealthPlugin from 'puppeteer-extra-plugin-stealth';
 import { reportError, reportSuccess } from '../../utils/apiHealth.js';
 
+puppeteer.use(StealthPlugin());
+
 const RUBINOT_BASE_URL = 'https://rubinot.com.br';
-const AXIOS_TIMEOUT = 10000; // 10 segundos
 const RECENT_DEATH_WINDOW_MINUTES = 30;
 
-// Cabeçalhos HTTP para emular um navegador comum e evitar bloqueios do Cloudflare
-const DEFAULT_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-  'Accept': 'application/json, text/plain, */*',
-  'Referer': 'https://rubinot.com.br/',
-  'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7'
-};
+// Singleton do Navegador Stealth para alta performance (não abre um Chrome novo a cada chamada)
+let browserInstance = null;
+let activePage = null;
+
+async function getStealthPage() {
+  if (browserInstance && activePage && !activePage.isClosed()) {
+    return activePage;
+  }
+
+  browserInstance = await puppeteer.launch({
+    headless: 'new',
+    args: ['--no-sandbox', '--disable-setuid-sandbox']
+  });
+
+  activePage = await browserInstance.newPage();
+  await activePage.setUserAgent(
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+  );
+
+  // Navega até a home para obter os cookies de autorização do Cloudflare
+  await activePage.goto(RUBINOT_BASE_URL, { waitUntil: 'networkidle2' });
+  return activePage;
+}
 
 export default class TibiaAPI {
   constructor({ worldName } = {}) {
     this.worldName = worldName || process.env.WORLD_NAME || '';
   }
 
-  // Método auxiliar para realizar requisições à API do Rubinot
+  // Requisição interna via navegador autenticado pelo Cloudflare
   async requestApi(endpoint) {
-    const url = `${RUBINOT_BASE_URL}${endpoint}`;
     try {
-      const response = await axios.get(url, {
-        headers: DEFAULT_HEADERS,
-        timeout: AXIOS_TIMEOUT
-      });
+      const page = await getStealthPage();
+
+      const result = await page.evaluate(async (path) => {
+        try {
+          const res = await fetch(path);
+          const text = await res.text();
+          return { status: res.status, text };
+        } catch (err) {
+          return { error: err.message };
+        }
+      }, endpoint);
+
+      if (result.error || result.status !== 200) {
+        // Se a sessão expirou por 403/401, força a renovação da página
+        if (result.status === 403 || result.status === 401) {
+          if (activePage) await activePage.goto(RUBINOT_BASE_URL, { waitUntil: 'networkidle2' });
+        }
+        reportError();
+        throw new Error(`API Rubinot retornou status HTTP ${result.status || 'ERROR'}`);
+      }
+
       reportSuccess();
-      return response.data;
+      return JSON.parse(result.text);
+
     } catch (error) {
       reportError();
       throw error;
@@ -40,14 +75,12 @@ export default class TibiaAPI {
      ------------------------------------- */
   async getCharacterInformation(characterName) {
     try {
-      // 1. Busca os dados do personagem no endpoint do Rubinot
       const encodedName = encodeURIComponent(characterName);
       const data = await this.requestApi(`/api/characters/search?name=${encodedName}`);
       
       const player = data.player || {};
-      
-      // 2. Busca a lista de mortes globais para filtrar as mortes do personagem
       let recentDeaths = [];
+
       try {
         const deathsData = await this.requestApi('/api/deaths?page=1');
         const allDeaths = deathsData.deaths || [];
@@ -66,7 +99,7 @@ export default class TibiaAPI {
           })
           .filter(d => moment().diff(moment(d.time), 'minutes') <= RECENT_DEATH_WINDOW_MINUTES);
       } catch (err) {
-        console.warn(`[RUBINOT API] Não foi possível buscar mortes recentes para ${characterName}:`, err.message);
+        // Falha silenciosa de mortes para não travar a busca do char
       }
 
       return {
@@ -79,10 +112,10 @@ export default class TibiaAPI {
           sex: player.sex || '',
           last_login: player.lastlogin ? moment.unix(Number(player.lastlogin)).toISOString() : null,
           guild: player.guild || null,
-          status: 'offline', // O Rubinot atualiza status via world online list
+          status: 'offline',
         },
         kills: recentDeaths,
-        characters: [], // Lista de alts se disponível
+        characters: [],
       };
     } catch (error) {
       console.error(`[RUBINOT API ERROR] getCharacterInformation (${characterName}):`, error.message);
@@ -102,11 +135,8 @@ export default class TibiaAPI {
         g => g.name && g.name.toLowerCase() === guildName.toLowerCase()
       );
 
-      // Se a lista de membros estiver embutida na guilda encontrada
       const members = targetGuild?.members || targetGuild?.characters || [];
-      const flatList = members.map(m => (typeof m === 'string' ? m : m.name)).filter(Boolean);
-
-      return flatList;
+      return members.map(m => (typeof m === 'string' ? m : m.name)).filter(Boolean);
     } catch (error) {
       console.error(`[RUBINOT API ERROR] getGuildInformation (${guildName}):`, error.message);
       return [];
@@ -125,12 +155,7 @@ export default class TibiaAPI {
         w => w.name && w.name.toLowerCase() === this.worldName.toLowerCase()
       );
 
-      // Se a API retornar uma lista de jogadores online no mundo
-      if (Array.isArray(currentWorld?.online_players)) {
-        return currentWorld.online_players;
-      }
-
-      return [];
+      return Array.isArray(currentWorld?.online_players) ? currentWorld.online_players : [];
     } catch (error) {
       console.error(`[RUBINOT API ERROR] getWorldOnline (${this.worldName}):`, error.message);
       throw error;
@@ -198,7 +223,6 @@ export default class TibiaAPI {
       const data = await this.requestApi(`/api/highscores?page=${page}`);
       const players = data.players || [];
 
-      // Filtra por mundo se o parâmetro worldName estiver configurado
       const filteredPlayers = this.worldName
         ? players.filter(p => p.worldName && p.worldName.toLowerCase() === this.worldName.toLowerCase())
         : players;
@@ -224,7 +248,7 @@ export default class TibiaAPI {
   }
 
   /* -------------------------------------
-     MÓDULO EXCLUSIVO RUBINOT: MORTES EM TEMPO REAL
+     MORTES EM TEMPO REAL (NATIVO RUBINOT)
      ------------------------------------- */
   async getGlobalDeaths(page = 1) {
     try {
