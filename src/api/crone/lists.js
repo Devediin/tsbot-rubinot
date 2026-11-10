@@ -42,7 +42,6 @@ import { syncGuildsTask } from './guild-sync.js';
 import { shouldAlertDown, shouldAlertRecovery } from '../../utils/apiHealth';
 import { collectExpSnapshots } from './exp-tracker.js';
 
-
 export const lastDeathKillers = new Map();
 const { WORLD_NAME } = process.env;
 const NEUTRAL_PAGE_SIZE = 50;
@@ -55,13 +54,13 @@ const announcedLevelUps = new Map();
 let previousOnlineNames = new Set();
 const recentlyOfflineMap = new Map();
 
-const getVocationLabel = ({ vocation }) => {
+const getVocationLabel = ({ vocation = '' }) => {
   if (vocation.includes('Royal Paladin') || vocation === 'Paladin') return '🏹 [RP]';
   if (vocation.includes('Master Sorcerer') || vocation === 'Sorcerer') return '🔥 [MS]';
   if (vocation.includes('Elder Druid') || vocation === 'Druid') return '🌿 [ED]';
   if (vocation.includes('Elite Knight') || vocation === 'Knight') return '🛡️ [EK]';
   if (vocation.includes('Exalted Monk') || vocation === 'Monk') return '🥋 [EM]';
-  return '❔ [UNK]';
+  return 'FB [UNK]';
 };
 
 const getVocationEmoji = (vocation = '') => {
@@ -70,7 +69,7 @@ const getVocationEmoji = (vocation = '') => {
   if (vocation.includes('Elder Druid') || vocation === 'Druid') return '🌿';
   if (vocation.includes('Elite Knight') || vocation === 'Knight') return '🛡️';
   if (vocation.includes('Exalted Monk') || vocation === 'Monk') return '🥋';
-  return '❔';
+  return '❓';
 };
 
 const getTypeLabel = (type = '') => {
@@ -78,12 +77,6 @@ const getTypeLabel = (type = '') => {
   if (type === 'enemy') return 'ENEMY';
   if (type === 'neutral') return 'NEUTRAL';
   return String(type || 'CHAR').toUpperCase();
-};
-
-const getTypeColorTag = (type = '') => {
-  if (type === 'friend') return '🟢';
-  if (type === 'enemy') return '🔴';
-  return '⚪';
 };
 
 const formatDeathAgeShort = (time) => {
@@ -104,12 +97,10 @@ const formatDeathMessage = ({ type, characterName, level, killers = [], time }) 
   const deathAge = formatDeathAgeShort(time);
   const safeName = characterName || 'Unknown';
 
-  // Filtra killers (remove o próprio char se ele se matou)
   const filteredKillers = killers.filter(
     k => k && k.name && k.name.toLowerCase() !== safeName.toLowerCase()
   );
 
-  // --- Killers do poke (máx 2) ---
   const pokeKillersBase = filteredKillers
     .slice(0, 2)
     .map(k => k.name)
@@ -121,7 +112,6 @@ const formatDeathMessage = ({ type, characterName, level, killers = [], time }) 
       ? `${pokeKillersBase} (+${extraCount})`
       : (pokeKillersBase || killers[0]?.name || 'unknown');
 
-  // --- Killers completos da privada ---
   const fullKillersText =
     filteredKillers.map(k => k.name).join(', ') ||
     killers[0]?.name ||
@@ -131,18 +121,14 @@ const formatDeathMessage = ({ type, characterName, level, killers = [], time }) 
   const color = isEnemy ? 'red' : 'green';
   const tag = isEnemy ? '[ENEMY]' : '[FRIEND]';
   const emoji = isEnemy ? '💀 🔴' : '🛡️ 🟢';
-
-  // TEXTO FIXO
   const actionText = 'Morreu para';
 
-  // --- POKE ---
   let shortMessage = `[b][${deathAge}] [color=${color}]${tag}[/color] ${safeName} ${level}[/b] ${actionText} [b]${pokeKillersText}[/b]`;
 
   if (shortMessage.length > MAX_POKE_LENGTH) {
     shortMessage = shortMessage.substring(0, MAX_POKE_LENGTH - 7) + '...[/b]';
   }
 
-  // --- PRIVADA ---
   const fullMessage = `${emoji} [b][color=${color}]${tag}[/color][/b] [B]${safeName}[/B] (${level}) ${actionText} [b]${fullKillersText}[/b]`;
 
   lastDeathKillers.set(
@@ -152,7 +138,6 @@ const formatDeathMessage = ({ type, characterName, level, killers = [], time }) 
 
   return { shortMessage, fullMessage };
 };
-
 
 const formatLevelMessage = ({ name, previousLevel, currentLevel, vocation, monitoredType }) => {
   const typeLabel = getTypeLabel(monitoredType);
@@ -171,54 +156,13 @@ const buildServerSaveMessage = ({ worldName, boostedCreature, boostedBoss }) => 
 const sortDescendingByLevel = (characters = []) => [...characters].sort((a, b) => Number(b.level) - Number(a.level));
 
 const splitByProfessions = (onlineCharacters = []) => {
-  const eks = sortDescendingByLevel(onlineCharacters.filter(({ vocation }) => vocation.includes('Elite Knight') || vocation === 'Knight'));
-  const ems = sortDescendingByLevel(onlineCharacters.filter(({ vocation }) => vocation.includes('Exalted Monk') || vocation === 'Monk'));
-  const rps = sortDescendingByLevel(onlineCharacters.filter(({ vocation }) => vocation.includes('Royal Paladin') || vocation === 'Paladin'));
-  const eds = sortDescendingByLevel(onlineCharacters.filter(({ vocation }) => vocation.includes('Elder Druid') || vocation === 'Druid'));
-  const mss = sortDescendingByLevel(onlineCharacters.filter(({ vocation }) => vocation.includes('Master Sorcerer') || vocation === 'Sorcerer'));
-  const nons = sortDescendingByLevel(onlineCharacters.filter(({ vocation }) => vocation === 'None'));
+  const eks = sortDescendingByLevel(onlineCharacters.filter(({ vocation = '' }) => vocation.includes('Elite Knight') || vocation === 'Knight'));
+  const ems = sortDescendingByLevel(onlineCharacters.filter(({ vocation = '' }) => vocation.includes('Exalted Monk') || vocation === 'Monk'));
+  const rps = sortDescendingByLevel(onlineCharacters.filter(({ vocation = '' }) => vocation.includes('Royal Paladin') || vocation === 'Paladin'));
+  const eds = sortDescendingByLevel(onlineCharacters.filter(({ vocation = '' }) => vocation.includes('Elder Druid') || vocation === 'Druid'));
+  const mss = sortDescendingByLevel(onlineCharacters.filter(({ vocation = '' }) => vocation.includes('Master Sorcerer') || vocation === 'Sorcerer'));
+  const nons = sortDescendingByLevel(onlineCharacters.filter(({ vocation = '' }) => vocation === 'None' || !vocation));
   return { eks, ems, rps, eds, mss, nons };
-};
-
-const chunkArray = (array = [], size = 5) => {
-  const chunks = [];
-  for (let i = 0; i < array.length; i += size) chunks.push(array.slice(i, i + size));
-  return chunks;
-};
-
-const getInformationFromCharacters = async (characterNames = []) => {
-  try {
-    const uniqueCharacters = [];
-    const seen = new Set();
-    for (const entry of characterNames) {
-      const key = `${entry.type}:${entry.characterName}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      uniqueCharacters.push(entry);
-    }
-    const chunks = chunkArray(uniqueCharacters, 5);
-    const results = [];
-    for (const chunk of chunks) {
-      const chunkResults = await Promise.all(chunk.map(async ({ type, characterName }) => {
-        try {
-          const information = await tibiaAPI.getCharacterInformation(characterName);
-          if (information.kills && Array.isArray(information.kills)) {
-            information.kills.forEach((death) => {
-              death.type = type;
-              death.characterName = characterName;
-            });
-          }
-          return { ...information, monitoredType: type, monitoredCharacterName: characterName };
-        } catch (error) {
-          return undefined;
-        }
-      }));
-      results.push(...chunkResults);
-    }
-    return results;
-  } catch (error) {
-    throw error;
-  }
 };
 
 const formatOnlineDuration = (firstSeenOnline) => {
@@ -269,7 +213,6 @@ const buildCharacterDescription = async ({ name, vocation, level }, isNeutral = 
   const onlineDuration = tracker?.firstSeenOnline ? formatOnlineDuration(tracker.firstSeenOnline) : '0m';
   const monthlyDiff = monthlyTracker ? formatMonthlyLevelDiff(monthlyTracker.startLevel, level) : '+0';
 
-  // Exp do dia anterior (só aparece se tiver dados)
   const expData = global.dailyExpCache?.[name.toLowerCase()];
   const expLabel = expData ? formatExpDiff(expData.expDiff) : '';
 
@@ -286,8 +229,8 @@ const appendProfessionBlock = async (title, list = [], description = '', isNeutr
 const generateDescription = async (data = {}, isNeutral = false) => {
   const { online = [], dbCharacters = [] } = data;
   const { eks, ems, rps, eds, mss, nons } = splitByProfessions(online);
-    let description = `[b][color=#00AAFF]Online ${online.length}/${dbCharacters.length}[/color][/b]\n`;
-  description += `[size=8][color=#666666]Exp ganha/perdida no dia anterior. (Top 1000 de experiência)[/color][/size]\n`;
+  let description = `[b][color=#00AAFF]Online ${online.length}/${dbCharacters.length}[/color][/b]\n`;
+  description += `[size=8][color=#666666]Exp ganha/perdida no dia anterior.[/color][/size]\n`;
   description = await appendProfessionBlock('🛡️ Elite Knights', eks, description, isNeutral);
   description = await appendProfessionBlock('🥋 Exalted Monks', ems, description, isNeutral);
   description = await appendProfessionBlock('🏹 Royal Paladins', rps, description, isNeutral);
@@ -301,16 +244,18 @@ const getOnlineCharacters = (onlineCharacters = [], dbCharacters = []) => {
   const online = [];
   onlineCharacters.forEach((onlineCharacter) => {
     dbCharacters.forEach(({ characterName }) => {
-      if (characterName === onlineCharacter.name) online.push(onlineCharacter);
+      if (characterName && onlineCharacter.name && characterName.toLowerCase() === onlineCharacter.name.toLowerCase()) {
+        online.push(onlineCharacter);
+      }
     });
   });
   return { online, dbCharacters };
 };
 
 const getAutomaticNeutralCharacters = (onlineCharacters = [], friendCharacters = [], enemyCharacters = []) => {
-  const friendNames = new Set(friendCharacters.map(({ characterName }) => characterName));
-  const enemyNames = new Set(enemyCharacters.map(({ characterName }) => characterName));
-  const neutralOnline = onlineCharacters.filter(({ name }) => !friendNames.has(name) && !enemyNames.has(name));
+  const friendNames = new Set(friendCharacters.map(({ characterName }) => characterName.toLowerCase()));
+  const enemyNames = new Set(enemyCharacters.map(({ characterName }) => characterName.toLowerCase()));
+  const neutralOnline = onlineCharacters.filter(({ name }) => name && !friendNames.has(name.toLowerCase()) && !enemyNames.has(name.toLowerCase()));
   return { online: sortDescendingByLevel(neutralOnline), dbCharacters: neutralOnline.map(({ name }) => ({ characterName: name, type: 'neutral-auto' })) };
 };
 
@@ -347,24 +292,14 @@ const updateRecentlyOfflineMap = (onlinePlayerNames = new Set()) => {
   previousOnlineNames = new Set(onlinePlayerNames);
 };
 
-const getRecentlyOfflineCharacters = (characters = []) => {
-  const recentlyOffline = [];
-  for (const character of characters) {
-    const { type, characterName } = character;
-    if (recentlyOfflineMap.has(characterName)) recentlyOffline.push({ type, characterName });
-  }
-  return recentlyOffline;
-};
-
 /* -------------------
-Progress LevelUP
+LEVEL UP PROCESS
 --------------------- */
-
 const processLevelUps = async (playersOnline = [], friendCharacters = [], teamspeak) => {
-  const friendNames = new Set(friendCharacters.map(({ characterName }) => characterName));
+  const friendNames = new Set(friendCharacters.map(({ characterName }) => characterName.toLowerCase()));
 
   for (const player of playersOnline) {
-    if (!friendNames.has(player.name)) continue;
+    if (!player.name || !friendNames.has(player.name.toLowerCase())) continue;
 
     const name = player.name;
     const currentLevel = Number(player.level);
@@ -386,8 +321,7 @@ const processLevelUps = async (playersOnline = [], friendCharacters = [], teamsp
       currentLevel > previousLevel &&
       alreadyAnnouncedLevel !== currentLevel;
 
-    // Se mudou de level (pra cima ou pra baixo), atualiza o grupo do TS imediatamente
-    if (levelChanged) {
+    if (levelChanged && teamspeak) {
       try {
         await syncClientLevelGroupByMainCharacter(teamspeak, name, currentLevel);
       } catch (error) {
@@ -404,7 +338,10 @@ const processLevelUps = async (playersOnline = [], friendCharacters = [], teamsp
         monitoredType
       });
 
-      await sendMassPrivateMessage(teamspeak, message);
+      console.log(`[LEVEL UP] ${message}`);
+      if (teamspeak) {
+        await sendMassPrivateMessage(teamspeak, message);
+      }
       announcedLevelUps.set(name, currentLevel);
     }
 
@@ -413,13 +350,13 @@ const processLevelUps = async (playersOnline = [], friendCharacters = [], teamsp
 };
 
 /* -------------------
-  DEATH CACHE
-  ------------------ */
-
+DEATH CACHE & MONITORING (RUBINOT NATIVO)
+--------------------- */
 const getDeathCacheKey = ({ characterName, time }) => `${characterName}::${time}`;
 
-const getNotPokedKills = async (kills = []) => {
+const processRubinotGlobalDeaths = async (teamspeak, enemyCharacters = [], friendCharacters = []) => {
   try {
+    const rawDeaths = await tibiaAPI.getGlobalDeaths(1);
     const deathsCache = await getDeathsCache();
     const cachedKeys = new Set(
       deathsCache.map(({ characterName, time }) =>
@@ -427,307 +364,145 @@ const getNotPokedKills = async (kills = []) => {
       )
     );
 
+    const enemyMap = new Map(enemyCharacters.map(c => [c.characterName.toLowerCase(), c]));
+    const friendMap = new Map(friendCharacters.map(c => [c.characterName.toLowerCase(), c]));
+
     const killsToPoke = [];
 
-    for (const death of kills) {
-      const { type, level, killers = [], time, characterName } = death;
+    for (const death of rawDeaths) {
+      const victimName = death.victim;
+      if (!victimName) continue;
 
-      if (type !== 'friend' && type !== 'enemy') continue;
+      const victimLower = victimName.toLowerCase();
+      const isEnemy = enemyMap.has(victimLower);
+      const isFriend = friendMap.has(victimLower);
 
-      const cacheKey = getDeathCacheKey({ characterName, time });
+      if (!isEnemy && !isFriend) continue; // Só notifica para Amigos ou Inimigos da Guild
+
+      const type = isEnemy ? 'enemy' : 'friend';
+      const timestampMs = death.time ? Number(death.time) * 1000 : Date.now();
+      const timeIso = new Date(timestampMs).toISOString();
+      const cacheKey = getDeathCacheKey({ characterName: victimName, time: timeIso });
+
       if (cachedKeys.has(cacheKey)) continue;
 
-      /* =========================
-         NOVO: SALVAR NO MONGO
-      ========================= */
+      const killers = [];
+      if (death.killed_by) {
+        killers.push({ name: death.killed_by, player: Boolean(death.is_player) });
+      }
+      if (death.mostdamage_by && death.mostdamage_by !== death.killed_by) {
+        killers.push({ name: death.mostdamage_by, player: Boolean(death.mostdamage_is_player) });
+      }
 
+      // Salva o WarEvent no MongoDB (Alimenta o Dashboard de Guerra)
       try {
         await WarEvent.create({
-          characterName,
+          characterName: victimName,
           type,
-          level,
+          level: death.level,
           killers: killers.map(k => ({
             name: k.name,
             isPlayer: k.player ?? true
           })),
-          time: new Date(time)
+          time: new Date(timestampMs)
         });
       } catch (err) {
         console.error('[WAR] Erro salvando WarEvent:', err.message);
       }
 
-      /* ========================= */
+      const formatted = formatDeathMessage({
+        type,
+        characterName: victimName,
+        level: death.level,
+        killers,
+        time: timeIso
+      });
 
-      killsToPoke.push(
-        formatDeathMessage({
-          type,
-          characterName,
-          level,
-          killers,
-          time
-        })
-      );
-
-      await addDeathsCache({ characterName, time });
+      killsToPoke.push(formatted);
+      await addDeathsCache({ characterName: victimName, time: timeIso });
     }
 
     return killsToPoke;
-
   } catch (error) {
-    throw error;
+    console.error('[RUBINOT DEATH PROCESSOR ERROR]', error.message);
+    return [];
   }
 };
 
-const deleteOrphanNeutralPageChannelsFromTs = async (teamspeak) => {
-  try {
-    const tsChannels = await teamspeak.channelList();
-    const dbNeutralPages = await Channels.find({ type: { $regex: /^neutral-page-/ } });
-    const validDbCids = new Set(dbNeutralPages.map(({ cid }) => Number(cid)));
-
-    const orphanNeutralPageChannels = tsChannels.filter(({ propcache = {} }) => {
-      const channelName = String(propcache.channel_name || '');
-      const cid = Number(propcache.cid || 0);
-      const isNeutralPageName =
-        channelName.startsWith('[cspacer]Neutrals Page ') ||
-        channelName.startsWith('Neutrals Page ');
-
-      if (!isNeutralPageName) return false;
-      return !validDbCids.has(cid);
-    });
-
-    for (const orphanChannel of orphanNeutralPageChannels) {
-      try {
-        const orphanCid = String(orphanChannel.propcache?.cid || '');
-        const orphanName = String(orphanChannel.propcache?.channel_name || '');
-
-        console.log(`[NEUTRAL CLEANUP] Apagando canal órfão: ${orphanName} (cid=${orphanCid})`);
-
-        await teamspeak.channelDelete(orphanCid, 1);
-
-        console.log(`[NEUTRAL CLEANUP] Removido com sucesso: ${orphanName}`);
-      } catch (error) {
-        console.error('[NEUTRAL CLEANUP ERROR]', error.message || error);
-      }
-    }
-  } catch (error) {
-    console.error('Erro limpando canais órfãos de neutral page:', error);
-  }
-};
-
-
-
-const processServerSaveStatus = async (teamspeak) => {
-  try {
-    const worldOverview = await tibiaAPI.getWorldOverview();
-    const serverSaveStatus = await getServerSaveStatus();
-    const onlineCount = Number(worldOverview.onlineCount || 0);
-    if (onlineCount <= 0) {
-      if (!serverSaveStatus?.isOffline) {
-        console.log('[SERVERSAVE] Mundo aparenta estar offline.');
-        await setServerSaveOffline();
-      }
-      return;
-    }
-    if (serverSaveStatus?.isOffline) {
-      const message = buildServerSaveMessage({
-        worldName: worldOverview.name || WORLD_NAME,
-        boostedCreature: worldOverview.boostedCreature,
-        boostedBoss: worldOverview.boostedBoss,
-      });
-      console.log(`[SERVERSAVE] Mundo voltou. Mensagem: ${message}`);
-      await sendMassPrivateMessage(teamspeak, message);
-      await setServerSaveOnline();
-      await setServerSaveAnnounced();
-      const { updateDailyInfoChannel } = await import('./daily-info');
-      await updateDailyInfoChannel(teamspeak);
-
-      // Coleta de exp diária (após SS)
-      await collectExpSnapshots();
-    }
-  } catch (error) {
-    console.error('[SERVERSAVE] Erro processando status do server save:', error);
-  }
-};
-
+/* -------------------
+START TASKS (CRON JOBS)
+--------------------- */
 export const startTasks = (teamspeak) => {
   const fastTask = cron.schedule('0-59/5 * * * * *', async () => {
-    if (isFastTaskRunning) {
-      console.log('[CRON] fastTask ainda em execução. Pulando esta rodada.');
-      return;
-    }
-
+    if (isFastTaskRunning) return;
     isFastTaskRunning = true;
 
     try {
       const enemyCharacters = await Characters.find({ type: 'enemy' });
       const friendCharacters = await Characters.find({ type: 'friend' });
 
-      const monitoredCharacters = [
-        ...enemyCharacters.map(({ type, characterName }) => ({ type, characterName })),
-        ...friendCharacters.map(({ type, characterName }) => ({ type, characterName })),
-      ];
-
       let playersOnline = [];
-try {
-  playersOnline = await tibiaAPI.getWorldOnline();
-} catch (e) {
-  console.error('[API] getWorldOnline falhou:', e.message);
-}
-      const onlinePlayerNames = new Set(playersOnline.map(({ name }) => name));
-
-      /* =========================
-         FOCO - BANCO (LOGIN)
-      ========================= */
-
-      if (!global.focusOnlineState) {
-        global.focusOnlineState = false;
+      try {
+        playersOnline = await tibiaAPI.getWorldOnline();
+      } catch (e) {
+        console.error('[API] getWorldOnline falhou:', e.message);
       }
 
+      const onlinePlayerNames = new Set(playersOnline.map(({ name }) => name));
+
+      // --- RASTREIO DE FOCO ---
+      if (!global.focusOnlineState) global.focusOnlineState = false;
       const focusCharacter = await Characters.findOne({ isFocus: true });
 
       if (focusCharacter) {
         const focusName = focusCharacter.characterName.toLowerCase();
-        const isOnline = playersOnline.some(p => p.name.toLowerCase() === focusName);
+        const isOnline = playersOnline.some(p => p.name && p.name.toLowerCase() === focusName);
 
         if (isOnline && !global.focusOnlineState) {
           global.focusOnlineState = true;
-          await sendMassPoke(
-            teamspeak,
-            `🎯 [b]FOCO ONLINE:[/b] ${focusCharacter.characterName}`
-          );
+          if (teamspeak) {
+            await sendMassPoke(teamspeak, `🎯 [b]FOCO ONLINE:[/b] ${focusCharacter.characterName}`);
+          }
         }
-
-        if (!isOnline) {
-          global.focusOnlineState = false;
-        }
+        if (!isOnline) global.focusOnlineState = false;
       }
 
       updateRecentlyOfflineMap(onlinePlayerNames);
 
-      const onlineEnemyCharacters = enemyCharacters
-        .filter(({ characterName }) => onlinePlayerNames.has(characterName))
-        .map(({ type, characterName }) => ({ type, characterName }));
-
-      const onlineFriendCharacters = friendCharacters
-        .filter(({ characterName }) => onlinePlayerNames.has(characterName))
-        .map(({ type, characterName }) => ({ type, characterName }));
-
-      const recentlyOfflineCharacters = getRecentlyOfflineCharacters(monitoredCharacters);
-
-      const deathPriorityCharacters = [
-        ...onlineEnemyCharacters,
-        ...onlineFriendCharacters,
-        ...recentlyOfflineCharacters
-      ].filter(({ characterName }) => characterName);
-
-      const allCharactersInformation = await getInformationFromCharacters(deathPriorityCharacters);
-
-      const deathListByCharacters = [];
-
-      if (allCharactersInformation && allCharactersInformation.length > 0) {
-        allCharactersInformation.forEach((data) => {
-          if (data && data.kills) deathListByCharacters.push(...data.kills);
-        });
-      }
-
-      console.log(`[DEATH] Characters monitorados online: ${onlineEnemyCharacters.length + onlineFriendCharacters.length}`);
-      console.log(`[DEATH] Characters monitorados recem-offline: ${recentlyOfflineCharacters.length}`);
-      console.log(`[DEATH] Death entries recentes encontradas: ${deathListByCharacters.length}`);
-
-      // ✅ CHARSYNC log detalhado
-const enemyOnlineDetails = playersOnline.filter(p =>
-  enemyCharacters.some(e => e.characterName === p.name)
-);
-
-const friendOnlineDetails = playersOnline.filter(p =>
-  friendCharacters.some(f => f.characterName === p.name)
-);
-
-console.log(`[CHARSYNC] >>> Iniciando ciclo`);
-console.log(`[CHARSYNC] Online no Tibia: ${playersOnline.length}`);
-console.log(`[CHARSYNC] Friends online: ${friendOnlineDetails.length}`);
-console.log(`[CHARSYNC] Enemys online: ${enemyOnlineDetails.length}`);
-
-for (const p of friendOnlineDetails) {
-  console.log(`[CHARSYNC] FRIEND -> ${p.name} (${p.vocation}, level ${p.level})`);
-}
-
-for (const p of enemyOnlineDetails) {
-  console.log(`[CHARSYNC] ENEMY  -> ${p.name} (${p.vocation}, level ${p.level})`);
-}
-
-if (deathListByCharacters.length > 0) {
-  for (const d of deathListByCharacters) {
-    const killers = (d.killers || []).map(k => k.name).join(', ');
-    console.log(`[CHARSYNC] ⚰ Morte: ${d.characterName} (${d.type}) por ${killers}`);
-  }
-}
-
-console.log(`[CHARSYNC] <<< Ciclo finalizado`);
-
-      const killsToPoke = await getNotPokedKills(deathListByCharacters);
+      // Rastreio e envio de Mortes do Rubinot em Tempo Real
+      const killsToPoke = await processRubinotGlobalDeaths(teamspeak, enemyCharacters, friendCharacters);
 
       if (killsToPoke.length > 0) {
         for (const deathData of killsToPoke) {
-          console.log(`[DEATH] Enviando poke: ${deathData.shortMessage}`);
-          // 1. Envia o Poke (Curto + Negrito + Cor)
-          await sendMassPoke(teamspeak, deathData.shortMessage);
-          // 2. Envia a Mensagem Privada (Completa + Emojis)
-          await sendMassPrivateMessage(teamspeak, deathData.fullMessage);
-        }
-      }
-
-      /* =========================
-         FOCO - MATOU FRIEND
-      ========================= */
-
-      if (focusCharacter) {
-        const focusName = focusCharacter.characterName.toLowerCase();
-
-        const matchedDeath = deathListByCharacters.find(d =>
-          d.type === 'friend' &&
-          d.killers?.some(k => k.name?.toLowerCase() === focusName)
-        );
-
-        if (matchedDeath) {
-          await sendMassPoke(
-            teamspeak,
-            `🚨 [b]FOCO MATOU:[/b] ${focusCharacter.characterName} eliminou ${matchedDeath.characterName}`
-          );
+          console.log(`[DEATH] ${deathData.shortMessage}`);
+          if (teamspeak) {
+            await sendMassPoke(teamspeak, deathData.shortMessage);
+            await sendMassPrivateMessage(teamspeak, deathData.fullMessage);
+          }
         }
       }
 
       await processLevelUps(playersOnline, friendCharacters, teamspeak);
       await syncOnlineTrackers(playersOnline);
       await syncMonthlyLevelTrackers(playersOnline);
-      await syncRegistrationGroups(teamspeak);
 
-      const enemyOnlineOfflineData = await generateDescription(getOnlineCharacters(playersOnline, enemyCharacters));
-      const friendOnlineOfflineData = await generateDescription(getOnlineCharacters(playersOnline, friendCharacters));
+      if (teamspeak) {
+        await syncRegistrationGroups(teamspeak);
 
-      const channelLists = await teamspeak.channelList();
-      const channelListsName = channelLists.map(({ propcache }) => propcache.channel_name);
+        const enemyOnlineOfflineData = await generateDescription(getOnlineCharacters(playersOnline, enemyCharacters));
+        const friendOnlineOfflineData = await generateDescription(getOnlineCharacters(playersOnline, friendCharacters));
 
-      await updateChannel(teamspeak, 'enemy', enemyOnlineOfflineData, channelListsName);
-      await updateChannel(teamspeak, 'friend', friendOnlineOfflineData, channelListsName);
+        const channelLists = await teamspeak.channelList();
+        const channelListsName = channelLists.map(({ propcache }) => propcache.channel_name);
 
-      await moveAfkClients(teamspeak);
-      await processServerSaveStatus(teamspeak);
+        await updateChannel(teamspeak, 'enemy', enemyOnlineOfflineData, channelListsName);
+        await updateChannel(teamspeak, 'friend', friendOnlineOfflineData, channelListsName);
 
-      // Verifica se API se recuperou
-      if (shouldAlertRecovery()) {
-        await sendMassPrivateMessage(teamspeak, '✅ [b]Leitura de dados funcionando novamente.[/b]');
-        console.log('[API HEALTH] Recuperação detectada. Alerta enviado.');
+        await moveAfkClients(teamspeak);
       }
 
     } catch (error) {
       console.error('[CRON] Erro na fastTask:', error);
-
-      // Verifica se deve alertar instabilidade
-      if (shouldAlertDown()) {
-        await sendMassPrivateMessage(teamspeak, '⚠️ [b]Falha na comunicação com API do Tibia.[/b]');
-        console.log('[API HEALTH] Alerta de instabilidade enviado.');
-      }
     } finally {
       isFastTaskRunning = false;
     }
@@ -735,54 +510,54 @@ console.log(`[CHARSYNC] <<< Ciclo finalizado`);
   }, { scheduled: false });
 
   const neutralTask = cron.schedule('0 * * * * *', async () => {
-    if (isSlowTaskRunning) {
-      console.log('[CRON] neutralTask ainda em execução. Pulando esta rodada.');
-      return;
-    }
+    if (isSlowTaskRunning) return;
     isSlowTaskRunning = true;
     try {
       const enemyCharacters = await Characters.find({ type: 'enemy' });
       const friendCharacters = await Characters.find({ type: 'friend' });
       let playersOnline = [];
-try {
-  playersOnline = await tibiaAPI.getWorldOnline();
-} catch (e) {
-  console.error('[API] getWorldOnline falhou:', e.message);
-}
-      const automaticNeutralData = getAutomaticNeutralCharacters(playersOnline, friendCharacters, enemyCharacters);
-      const channelLists = await teamspeak.channelList();
-      const channelListsName = channelLists.map(({ propcache }) => propcache.channel_name);
-      const neutralOnline = automaticNeutralData.online;
-      const { eks, ems, rps, eds, mss, nons } = splitByProfessions(neutralOnline);
-
-      const neutralSummaryDescription = `[b][color=#00AAFF]Online ${neutralOnline.length}/${automaticNeutralData.dbCharacters.length}[/color][/b]\n\n` +
-        `🛡️ Elite Knights: [b]${eks.length}[/b]\n` +
-        `🥋 Exalted Monks: [b]${ems.length}[/b]\n` +
-        `🏹 Royal Paladins: [b]${rps.length}[/b]\n` +
-        `🌿 Elder Druids: [b]${eds.length}[/b]\n` +
-        `🔥 Master Sorcerers: [b]${mss.length}[/b]\n` +
-        `❔ No Vocation: [b]${nons.length}[/b]\n`;
-
-      const neutralSummaryData = {
-        online: neutralOnline,
-        dbCharacters: automaticNeutralData.dbCharacters,
-        description: neutralSummaryDescription,
-      };
-      await updateChannel(teamspeak, 'neutral', neutralSummaryData, channelListsName);
-      const neutralPages = paginateList(automaticNeutralData.online, NEUTRAL_PAGE_SIZE);
-      const neutralParentChannel = await Channels.findOne({ type: 'neutral' });
-      for (let i = 0; i < neutralPages.length; i += 1) {
-        const page = neutralPages[i];
-        const start = i * NEUTRAL_PAGE_SIZE + 1;
-        const end = i * NEUTRAL_PAGE_SIZE + page.length;
-        const pageData = { online: page, dbCharacters: page.map(({ name }) => ({ characterName: name, type: 'neutral-auto' })) };
-        const { description } = await generateDescription(pageData, true);
-        const rangeLabel = `${start}-${end}`;
-        await upsertNeutralPageChannel(teamspeak, i, rangeLabel, description, neutralParentChannel);
+      try {
+        playersOnline = await tibiaAPI.getWorldOnline();
+      } catch (e) {
+        console.error('[API] getWorldOnline falhou:', e.message);
       }
-      await deleteUnusedNeutralPageChannels(teamspeak, neutralPages.map((_, index) => index));
-      // await deleteOrphanNeutralPageChannelsFromTs(teamspeak);
-      await syncRegistrationGroups(teamspeak);
+
+      const automaticNeutralData = getAutomaticNeutralCharacters(playersOnline, friendCharacters, enemyCharacters);
+
+      if (teamspeak) {
+        const channelLists = await teamspeak.channelList();
+        const channelListsName = channelLists.map(({ propcache }) => propcache.channel_name);
+        const neutralOnline = automaticNeutralData.online;
+        const { eks, ems, rps, eds, mss, nons } = splitByProfessions(neutralOnline);
+
+        const neutralSummaryDescription = `[b][color=#00AAFF]Online ${neutralOnline.length}/${automaticNeutralData.dbCharacters.length}[/color][/b]\n\n` +
+          `🛡️ Elite Knights: [b]${eks.length}[/b]\n` +
+          `🥋 Exalted Monks: [b]${ems.length}[/b]\n` +
+          `🏹 Royal Paladins: [b]${rps.length}[/b]\n` +
+          `🌿 Elder Druids: [b]${eds.length}[/b]\n` +
+          `🔥 Master Sorcerers: [b]${mss.length}[/b]\n` +
+          `❔ No Vocation: [b]${nons.length}[/b]\n`;
+
+        const neutralSummaryData = {
+          online: neutralOnline,
+          dbCharacters: automaticNeutralData.dbCharacters,
+          description: neutralSummaryDescription,
+        };
+        await updateChannel(teamspeak, 'neutral', neutralSummaryData, channelListsName);
+        const neutralPages = paginateList(automaticNeutralData.online, NEUTRAL_PAGE_SIZE);
+        const neutralParentChannel = await Channels.findOne({ type: 'neutral' });
+        for (let i = 0; i < neutralPages.length; i += 1) {
+          const page = neutralPages[i];
+          const start = i * NEUTRAL_PAGE_SIZE + 1;
+          const end = i * NEUTRAL_PAGE_SIZE + page.length;
+          const pageData = { online: page, dbCharacters: page.map(({ name }) => ({ characterName: name, type: 'neutral-auto' })) };
+          const { description } = await generateDescription(pageData, true);
+          const rangeLabel = `${start}-${end}`;
+          await upsertNeutralPageChannel(teamspeak, i, rangeLabel, description, neutralParentChannel);
+        }
+        await deleteUnusedNeutralPageChannels(teamspeak, neutralPages.map((_, index) => index));
+        await syncRegistrationGroups(teamspeak);
+      }
       await updateMeta();
     } catch (error) {
       console.error('[CRON] Erro na neutralTask:', error);
@@ -794,17 +569,14 @@ try {
   fastTask.start();
   neutralTask.start();
 
-  // Sincronização Automática de Guildas (De hora em hora)
+  // Sincronização Automática de Guildas
   cron.schedule('0 * * * *', async () => {
-    console.log('[CRON] Buscando guilds para sincronização...');
-    
-    // Busca todas as guilds únicas que estão na sua Enemy List e Friend List
+    if (!teamspeak) return;
+    console.log('[CRON] Buscando guilds para sincronização Rubinot...');
     const friendGuilds = await Characters.distinct('guildName', { type: 'friend' });
     const enemyGuilds = await Characters.distinct('guildName', { type: 'enemy' });
 
-    // Roda a sincronização para cada uma encontrada
     for (const g of friendGuilds) { if (g) await syncGuildsTask(teamspeak, g, 'friend'); }
     for (const g of enemyGuilds) { if (g) await syncGuildsTask(teamspeak, g, 'enemy'); }
   });
-  
 };
