@@ -7,11 +7,15 @@ const tibiaAPI = new TibiaAPI({ worldName: WORLD_NAME });
 
 export const syncGuildsTask = async (teamspeak, guildName, type) => {
   try {
+    if (!guildName) return;
+
+    console.log(`[SYNC RUBINOT] Sincronizando guild ${type.toUpperCase()}: ${guildName}...`);
+
     const apiMembers = await tibiaAPI.getGuildInformation(guildName);
 
     // TRAVA 1: Se API retornar vazio, aborta para não apagar o banco
     if (!apiMembers || apiMembers.length === 0) {
-      console.log(`[SYNC] ${guildName} retornou vazia da API. Abortando.`);
+      console.log(`[SYNC RUBINOT] ${guildName} retornou sem membros da API. Abortando sincronização por segurança.`);
       return;
     }
 
@@ -25,17 +29,17 @@ export const syncGuildsTask = async (teamspeak, guildName, type) => {
     const joined = apiMembers.filter(name => name && !dbNames.includes(name));
     const left = dbNames.filter(name => name && !apiMembers.includes(name));
 
-    // TRAVA 2: Se mais de 50% da guild "saiu", algo está errado. Aborta.
+    // TRAVA 2: Se mais de 50% da guild "saiu", aborta por segurança
     const totalInDb = dbNames.length;
     if (totalInDb > 0 && left.length > totalInDb * 0.5) {
-      console.log(`[SYNC] ${guildName}: muitas saídas detectadas (${left.length}/${totalInDb}). Possível erro da API. Abortando.`);
+      console.log(`[SYNC RUBINOT] ${guildName}: muitas saídas detectadas (${left.length}/${totalInDb}). Possível instabilidade na API. Abortando.`);
       return;
     }
 
     const emoji = type === 'friend' ? '🟢' : '🔴';
     const typeLabel = type === 'friend' ? 'FRIEND' : 'ENEMY';
 
-       // TRATAR ENTRADAS E RENAMES
+    // TRATAR ENTRADAS E RENAMES
     for (const name of joined) {
       if (!name) continue;
 
@@ -55,35 +59,42 @@ export const syncGuildsTask = async (teamspeak, guildName, type) => {
         }
       } catch (e) {}
 
-      // GRAVAÇÃO NO BANCO
+      // GRAVAÇÃO NO BANCO ISOLADO DO RUBINOT
       const exists = await Characters.findOne({ characterName: name, type: type });
       if (!exists) {
         await Characters.create({ characterName: name, type: type, guildName: guildName });
       }
 
-      // MENSAGEM SEPARADA: RENAME vs ENTRADA NOVA
-      if (isRename) {
-        await sendMassPrivateMessage(teamspeak, 
-`${emoji} [b]GUILD ${typeLabel} - RENAME[/b]
+      // NOTIFICAÇÃO NO TEAMSPEAK (Se o TS3 estiver ativo)
+      if (teamspeak) {
+        if (isRename) {
+          await sendMassPrivateMessage(teamspeak, 
+`${emoji} [b]GUILD ${typeLabel} - RENAME (RUBINOT)[/b]
 [b]${name}[/b]
 Antigo: [b]${oldName}[/b]
 Guild: ${guildName}`
-        );
-      } else {
-        await sendMassPrivateMessage(teamspeak, `${emoji} [b]GUILD ${typeLabel}:[/b] ${name} ENTROU na guild ${guildName}.`);
+          );
+        } else {
+          await sendMassPrivateMessage(teamspeak, `${emoji} [b]GUILD ${typeLabel}:[/b] ${name} ENTROU na guild ${guildName}.`);
+        }
       }
+
+      console.log(`[SYNC RUBINOT] ${emoji} + Entrou: ${name} (${guildName})`);
     }
 
     // TRATAR SAÍDAS
     for (const name of left) {
       if (!name) continue;
       await Characters.deleteOne({ characterName: name, type: type });
-      await sendMassPrivateMessage(teamspeak, `${emoji} [b]GUILD ${typeLabel}:[/b] ${name} SAIU da guild ${guildName}.`);
+      if (teamspeak) {
+        await sendMassPrivateMessage(teamspeak, `${emoji} [b]GUILD ${typeLabel}:[/b] ${name} SAIU da guild ${guildName}.`);
+      }
+      console.log(`[SYNC RUBINOT] ${emoji} - Saiu: ${name} (${guildName})`);
     }
 
-    console.log(`[SYNC] ${guildName} concluída. +${joined.length} -${left.length}`);
+    console.log(`[SYNC RUBINOT] Guild ${guildName} concluída. (+${joined.length} entrou, -${left.length} saiu)`);
 
   } catch (error) {
-    console.error(`[SYNC ERROR] ${guildName}:`, error);
+    console.error(`[SYNC ERROR RUBINOT] ${guildName}:`, error.message);
   }
 };
