@@ -8,7 +8,6 @@ puppeteer.use(StealthPlugin());
 const RUBINOT_BASE_URL = 'https://rubinot.com.br';
 const RECENT_DEATH_WINDOW_MINUTES = 30;
 
-// Singleton do Navegador Stealth para alta performance (não abre um Chrome novo a cada chamada)
 let browserInstance = null;
 let activePage = null;
 
@@ -27,7 +26,6 @@ async function getStealthPage() {
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
   );
 
-  // Navega até a home para obter os cookies de autorização do Cloudflare
   await activePage.goto(RUBINOT_BASE_URL, { waitUntil: 'networkidle2' });
   return activePage;
 }
@@ -37,23 +35,24 @@ export default class TibiaAPI {
     this.worldName = worldName || process.env.WORLD_NAME || '';
   }
 
-  // Requisição interna via navegador autenticado pelo Cloudflare
   async requestApi(endpoint) {
     try {
       const page = await getStealthPage();
 
-      const result = await page.evaluate(async (path) => {
-        try {
-          const res = await fetch(path);
-          const text = await res.text();
-          return { status: res.status, text };
-        } catch (err) {
-          return { error: err.message };
-        }
+      // Utiliza sintaxe de Promises puras (.then) para evitar que o Babel injete ajudantes async/await no contexto do navegador
+      const result = await page.evaluate((path) => {
+        return fetch(path)
+          .then(function (res) {
+            return res.text().then(function (text) {
+              return { status: res.status, text: text };
+            });
+          })
+          .catch(function (err) {
+            return { error: err.message };
+          });
       }, endpoint);
 
       if (result.error || result.status !== 200) {
-        // Se a sessão expirou por 403/401, força a renovação da página
         if (result.status === 403 || result.status === 401) {
           if (activePage) await activePage.goto(RUBINOT_BASE_URL, { waitUntil: 'networkidle2' });
         }
@@ -99,7 +98,7 @@ export default class TibiaAPI {
           })
           .filter(d => moment().diff(moment(d.time), 'minutes') <= RECENT_DEATH_WINDOW_MINUTES);
       } catch (err) {
-        // Falha silenciosa de mortes para não travar a busca do char
+        // Falha silenciosa de mortes para não travar a busca
       }
 
       return {
@@ -248,7 +247,7 @@ export default class TibiaAPI {
   }
 
   /* -------------------------------------
-     MORTES EM TEMPO REAL (NATIVO RUBINOT)
+     MORTES EM TEMPO REAL
      ------------------------------------- */
   async getGlobalDeaths(page = 1) {
     try {
