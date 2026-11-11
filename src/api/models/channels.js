@@ -1,4 +1,4 @@
-import { getChannelId } from '../utils/ts3-resolver';
+import { getChannelId } from '../../utils/ts3-resolver';
 
 // NOMES DE CANAIS DEDICADOS AO RUBINOT (ISOLADOS DO GLOBAL)
 const NEUTRAL_PARENT_NAME = '[cspacer]Rubinot Neutrals';
