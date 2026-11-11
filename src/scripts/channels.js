@@ -1,8 +1,12 @@
 import { getChannelId } from '../utils/ts3-resolver';
 
-const NEUTRAL_PARENT_NAME = '[cspacer]Neutrals';
-const FRIEND_CHANNEL_NAME = '[cspacer]Friends';
-const ENEMY_CHANNEL_NAME = '[cspacer]Enemys';
+// ═══════════════════════════════════════════════════════════════
+// NOMES EXCLUSIVOS DO RUBINOT — NUNCA EDITAR OS CANAIS DO GLOBAL
+// ═══════════════════════════════════════════════════════════════
+const NEUTRAL_PARENT_NAME = '[cspacer]Rubinot Neutrals';
+const FRIEND_CHANNEL_NAME = '[cspacer]Rubinot Friends';
+const ENEMY_CHANNEL_NAME  = '[cspacer]Rubinot Enemys';
+const NEUTRAL_PAGE_PREFIX = '[cspacer]Rubinot Neutrals Page ';
 
 const getChannelNameByType = (type) => {
   if (type === 'friend') return FRIEND_CHANNEL_NAME;
@@ -31,40 +35,50 @@ const applyNeutralPagePermissions = async (teamspeak, cid) => {
     await teamspeak.channelSetPerm(Number(cid), 'i_channel_needed_join_power', 99);
     await teamspeak.channelSetPerm(Number(cid), 144, 2);
   } catch (error) {
-    console.error(`[CHANNELS] Erro aplicando perms na neutral page cid=${cid}:`, error.message || error);
+    console.error(`[CHANNELS RUBINOT] Erro aplicando perms na neutral page cid=${cid}:`, error.message || error);
   }
 };
 
-const findChannelByExactName = async (teamspeak, channelName) => {
+const findRubinotChannelByName = async (teamspeak, targetName) => {
   const channels = await teamspeak.channelList();
-  return channels.find(({ propcache = {} }) => (
-    String(propcache.channel_name || '') === String(channelName)
-  )) || null;
+  return channels.find(({ propcache = {} }) => {
+    const name = String(propcache.channel_name || '');
+    // Busca exata ou com sufixo de contagem (X/Y)
+    return name === targetName || name.startsWith(`${targetName} (`);
+  }) || null;
 };
 
 /**
- * Atualiza canal Friends, Enemys ou Neutrals (pai).
- * Resolve via nome com ts3-resolver, sem depender do Mongo.
+ * Atualiza canal Rubinot Friends, Rubinot Enemys ou Rubinot Neutrals (pai).
  */
 export const updateChannel = async (teamspeak, type, onlineData = {}, channelListsName = []) => {
   try {
     const baseName = getChannelNameByType(type);
     if (!baseName) return false;
 
-    const cid = getChannelId(baseName);
-    if (!cid) {
-      console.log(`[CHANNELS] Canal base "${baseName}" não encontrado no cache.`);
-      return false;
+    // Tenta resolver pelo cache primeiro
+    let cid = getChannelId(baseName);
+    let channelFromTs = null;
+
+    if (cid) {
+      channelFromTs = await teamspeak.getChannelByID(cid);
     }
 
-    const channelFromTs = await teamspeak.getChannelByID(cid);
+    // Fallback: busca pelo nome exato no TS3
     if (!channelFromTs) {
-      console.log(`[CHANNELS] Canal cid=${cid} não existe no TS3.`);
+      const found = await findRubinotChannelByName(teamspeak, baseName);
+      if (found) {
+        cid = Number(found.propcache.cid);
+        channelFromTs = await teamspeak.getChannelByID(cid);
+      }
+    }
+
+    if (!channelFromTs) {
+      console.log(`[CHANNELS RUBINOT] Canal "${baseName}" não encontrado. Crie manualmente no TS3.`);
       return false;
     }
 
     const { online, dbCharacters, description } = onlineData;
-
     const onlinePlayers = online ? online.length : 0;
     const charactersFromList = dbCharacters ? dbCharacters.length : 0;
 
@@ -83,14 +97,13 @@ export const updateChannel = async (teamspeak, type, onlineData = {}, channelLis
 
     return true;
   } catch (error) {
-    console.error(`[CHANNELS] Erro atualizando canal ${type}:`, error.message || error);
+    console.error(`[CHANNELS RUBINOT] Erro atualizando canal ${type}:`, error.message || error);
     return false;
   }
 };
 
 /**
- * Cria/atualiza um Neutrals Page como filho do canal Neutrals (pai).
- * Resolve parent dinamicamente, sem depender do Mongo.
+ * Cria/atualiza um Rubinot Neutrals Page como filho do canal Rubinot Neutrals.
  */
 export const upsertNeutralPageChannel = async (
   teamspeak,
@@ -98,17 +111,26 @@ export const upsertNeutralPageChannel = async (
   rangeLabel = '',
   description = ''
 ) => {
-
-  const baseName = `[cspacer]Neutrals Page ${pageIndex + 1}`;
+  const baseName = `${NEUTRAL_PAGE_PREFIX}${pageIndex + 1}`;
   const finalDescription = `[b]Faixa: ${rangeLabel}[/b]\n\n${description}`;
 
-  const neutralParentCid = getChannelId(NEUTRAL_PARENT_NAME);
+  // Resolve o canal pai Rubinot Neutrals
+  let neutralParentCid = getChannelId(NEUTRAL_PARENT_NAME);
+
   if (!neutralParentCid) {
-    console.log('[CHANNELS] Canal pai Neutrals não encontrado no cache.');
+    const parentChannel = await findRubinotChannelByName(teamspeak, NEUTRAL_PARENT_NAME);
+    if (parentChannel) {
+      neutralParentCid = Number(parentChannel.propcache.cid);
+    }
+  }
+
+  if (!neutralParentCid) {
+    console.log('[CHANNELS RUBINOT] Canal pai "Rubinot Neutrals" não encontrado.');
     return false;
   }
 
-  let existing = await findChannelByExactName(teamspeak, baseName);
+  // Verifica se a página já existe
+  let existing = await findRubinotChannelByName(teamspeak, baseName);
 
   if (existing) {
     const existingCid = Number(existing.propcache.cid);
@@ -120,13 +142,14 @@ export const upsertNeutralPageChannel = async (
         cpid: neutralParentCid,
       });
     } catch (e) {
-      console.error(`[CHANNELS] Erro editando neutral page cid=${existingCid}:`, e.message || e);
+      console.error(`[CHANNELS RUBINOT] Erro editando neutral page cid=${existingCid}:`, e.message || e);
     }
 
     await applyNeutralPagePermissions(teamspeak, existingCid);
     return true;
   }
 
+  // Cria nova página
   try {
     const created = await teamspeak.channelCreate(baseName, {
       channel_description: finalDescription,
@@ -140,28 +163,29 @@ export const upsertNeutralPageChannel = async (
       await applyNeutralPagePermissions(teamspeak, createdCid);
     }
   } catch (e) {
-    console.error('[CHANNELS] Erro criando neutral page:', e.message || e);
+    console.error('[CHANNELS RUBINOT] Erro criando neutral page:', e.message || e);
   }
 
   return true;
 };
 
 /**
- * Apaga páginas Neutrals que não estão mais sendo usadas.
- * Funciona escaneando o TS3, não o Mongo.
+ * Apaga páginas Rubinot Neutrals Page que não estão mais sendo usadas.
+ * Só toca em canais com prefixo "Rubinot Neutrals Page".
  */
 export const deleteUnusedNeutralPageChannels = async (teamspeak, validPageIndexes = []) => {
   try {
     const channels = await teamspeak.channelList();
 
+    // Filtra SOMENTE páginas do Rubinot
     const neutralPages = channels.filter(({ propcache = {} }) => {
       const name = String(propcache.channel_name || '');
-      return name.startsWith('[cspacer]Neutrals Page ');
+      return name.startsWith(NEUTRAL_PAGE_PREFIX);
     });
 
     for (const ch of neutralPages) {
       const name = String(ch.propcache.channel_name || '');
-      const match = name.match(/Neutrals Page (\d+)/);
+      const match = name.match(/Rubinot Neutrals Page (\d+)/);
       if (!match) continue;
 
       const pageNumber = Number(match[1]);
@@ -174,21 +198,21 @@ export const deleteUnusedNeutralPageChannels = async (teamspeak, validPageIndexe
         const tsChannel = await teamspeak.getChannelByID(cid);
         if (tsChannel) {
           await tsChannel.del(true);
-          console.log(`[CHANNELS] Página neutra removida: ${name} (cid=${cid})`);
+          console.log(`[CHANNELS RUBINOT] Página neutra removida: ${name} (cid=${cid})`);
         }
       } catch (e) {
-        console.error(`[CHANNELS] Erro removendo neutral page ${name}:`, e.message || e);
+        console.error(`[CHANNELS RUBINOT] Erro removendo neutral page ${name}:`, e.message || e);
       }
     }
   } catch (error) {
-    console.error('[CHANNELS] Erro em deleteUnusedNeutralPageChannels:', error.message || error);
+    console.error('[CHANNELS RUBINOT] Erro em deleteUnusedNeutralPageChannels:', error.message || error);
   }
 
   return true;
 };
 
 /**
- * Mantida por compatibilidade com lists.js / setup.
+ * Mantida por compatibilidade com create-channels / setup.
  */
 export const createChannel = async (teamspeak, { name, type, description }, data = {}) => {
   try {
@@ -201,6 +225,6 @@ export const createChannel = async (teamspeak, { name, type, description }, data
 
     return channel;
   } catch (error) {
-    console.error('[CHANNELS] createChannel error:', error.message || error);
+    console.error('[CHANNELS RUBINOT] createChannel error:', error.message || error);
   }
 };
