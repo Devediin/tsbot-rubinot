@@ -24,6 +24,8 @@ const nickname = TS3_NICKNAME || BOT_NAME || 'RubinotBot';
 
 export default async (props = {}) => {
   return new Promise((resolve, reject) => {
+    console.log(`[TS3 CONNECT] Conectando a ${host}:${queryport} como "${nickname}" (User: ${username})...`);
+
     const teamspeak = new TeamSpeak({
       host,
       username,
@@ -40,50 +42,33 @@ export default async (props = {}) => {
 
     teamspeak.on('ready', async () => {
       try {
-        // 1. Garante a seleção do Servidor Virtual no TS3
-        try {
-          await teamspeak.useByPort(serverport);
-        } catch (e1) {
-          console.log(`[TS3 WARN] useByPort(${serverport}) retornou avisos, tentando useBySid(1)...`);
-          try {
-            await teamspeak.useBySid(1);
-          } catch (e2) {
-            console.error('[TS3 ERROR] Falha ao selecionar servidor virtual:', e2.message || e2);
-          }
-        }
+        console.log(`[TS3 READY] Conexão estabelecida e autenticada com sucesso!`);
 
-        // 2. Diagnóstico de escopo e usuário no TS3
-        const who = await teamspeak.whoami();
-        console.log(`[TS3 INFO] Conectado como: ${who.clientNickname} (Login: ${who.clientUseraccount}) | Server ID: ${who.virtualserverId}`);
-
-        if (!who.virtualserverId || Number(who.virtualserverId) === 0) {
-          throw new Error('O bot não conseguiu entrar no Servidor Virtual 1. Verifique as permissões de Query.');
-        }
-
-        // 3. Carrega o cache de grupos e canais
+        // Carrega o cache de grupos e canais do TS3
         await loadTS3Cache(teamspeak);
 
-        // 4. Registra os eventos do TS3
+        // Registra os eventos de escuta do TS3
         await teamspeak.registerEvent('textprivate');
         await teamspeak.registerEvent('server');
         await teamspeak.registerEvent('channel', 0);
 
+        // Inicia as tarefas de sincronização em segundo plano
         startTasks(teamspeak);
 
         if (typeof startTwitchTask === 'function') {
           startTwitchTask(teamspeak);
         }
 
-        console.log('✅ TS3 cache e tarefas iniciados com sucesso!');
+        console.log('✅ TS3 cache e crons iniciados com sucesso!');
         resolve(teamspeak);
       } catch (error) {
-        console.error('❌ Erro no ready do TS3:', error.message || error);
+        console.error('❌ Erro durante a inicialização no ready:', error.message || error);
         reject(error);
       }
     });
 
     teamspeak.on('error', (error) => {
-      console.error('TS3 connection error:', error.message || error);
+      console.error('❌ TS3 connection error:', error.message || error);
       reject(error);
     });
   });
