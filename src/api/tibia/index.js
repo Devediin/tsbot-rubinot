@@ -10,23 +10,44 @@ const RECENT_DEATH_WINDOW_MINUTES = 30;
 
 let browserInstance = null;
 let activePage = null;
+let isInitializing = false;
 
+// Garante que o navegador seja iniciado e mantido em uma página estável
 async function getStealthPage() {
   if (browserInstance && activePage && !activePage.isClosed()) {
     return activePage;
   }
 
-  browserInstance = await puppeteer.launch({
-    headless: 'new',
-    args: ['--no-sandbox', '--disable-setuid-sandbox']
-  });
+  if (isInitializing) {
+    while (isInitializing) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    if (activePage && !activePage.isClosed()) return activePage;
+  }
 
-  activePage = await browserInstance.newPage();
-  await activePage.setUserAgent(
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-  );
+  isInitializing = true;
+  try {
+    if (browserInstance) {
+      try { await browserInstance.close(); } catch (e) {}
+    }
 
-  await activePage.goto(RUBINOT_BASE_URL, { waitUntil: 'networkidle2' });
+    browserInstance = await puppeteer.launch({
+      headless: 'new',
+      args: ['--no-sandbox', '--disable-setuid-sandbox']
+    });
+
+    activePage = await browserInstance.newPage();
+    await activePage.setUserAgent(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+    );
+
+    await activePage.goto(RUBINOT_BASE_URL, { waitUntil: 'networkidle2', timeout: 30000 });
+  } catch (err) {
+    console.error('[RUBINOT BROWSER INIT ERROR]', err.message);
+  } finally {
+    isInitializing = false;
+  }
+
   return activePage;
 }
 
@@ -35,12 +56,14 @@ export default class TibiaAPI {
     this.worldName = worldName || process.env.WORLD_NAME || 'Infernum I';
   }
 
-  async requestApi(endpoint) {
+  // Executa requisições via fetch interno SEM NUNCA usar page.goto()
+  async fetchInternal(path) {
     try {
       const page = await getStealthPage();
+      if (!page) throw new Error('Não foi possível obter a página do Puppeteer.');
 
-      const result = await page.evaluate((path) => {
-        return fetch(path)
+      const result = await page.evaluate((targetPath) => {
+        return fetch(targetPath)
           .then(function (res) {
             return res.text().then(function (text) {
               return { status: res.status, text: text };
@@ -49,101 +72,90 @@ export default class TibiaAPI {
           .catch(function (err) {
             return { error: err.message };
           });
-      }, endpoint);
+      }, path);
 
-      if (result.error || result.status !== 200) {
-        if (result.status === 403 || result.status === 401) {
-          if (activePage) await activePage.goto(RUBINOT_BASE_URL, { waitUntil: 'networkidle2' });
-        }
+      if (result.error || !result.status || result.status !== 200) {
         reportError();
-        throw new Error(`API Rubinot retornou status HTTP ${result.status || 'ERROR'}`);
+        throw new Error(`HTTP ${result.status || 'ERROR'} ao buscar ${path}`);
       }
 
       reportSuccess();
-      return JSON.parse(result.text);
-
+      return result.text;
     } catch (error) {
       reportError();
       throw error;
     }
   }
 
+  async requestApi(endpoint) {
+    const rawText = await this.fetchInternal(endpoint);
+    try {
+      return JSON.parse(rawText);
+    } catch (e) {
+      throw new Error(`Resposta inválida da API Rubinot em ${endpoint}`);
+    }
+  }
+
   /* -------------------------------------
-     PLAYERS ONLINE (FILTRADO POR MUNDO)
+     PLAYERS ONLINE (EXCLUSIVO DO SEU MUNDO)
      ------------------------------------- */
   async getWorldOnline() {
     try {
-      const page = await getStealthPage();
-      const worldUrl = `${RUBINOT_BASE_URL}/worlds/${encodeURIComponent(this.worldName)}`;
+      const worldPath = `/worlds/${encodeURIComponent(this.worldName)}`;
+      const htmlText = await this.fetchInternal(worldPath);
 
-      // Navega até a página específica do mundo do .env (ex: Infernum I)
-      await page.goto(worldUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+      let players = [];
 
-      // Extrai os dados dos jogadores online do estado do Next.js
-      const onlinePlayers = await page.evaluate((targetWorld) => {
-        let players = [];
+      // 1. Tenta extrair do objeto __NEXT_DATA__
+      const nextDataMatch = htmlText.match(/<script id="__NEXT_DATA__" type="application\/json">(.*?)<\/script>/s);
+      if (nextDataMatch && nextDataMatch[1]) {
+        try {
+          const nextData = JSON.parse(nextDataMatch[1]);
+          const pageProps = nextData?.props?.pageProps || {};
+          const rawList = pageProps.world?.onlinePlayers || pageProps.onlinePlayers || pageProps.players || pageProps.online_players || [];
 
-        // 1. Tenta extrair do __NEXT_DATA__
-        const nextDataEl = document.getElementById('__NEXT_DATA__');
-        if (nextDataEl) {
-          try {
-            const parsed = JSON.parse(nextDataEl.textContent);
-            const pageProps = parsed?.props?.pageProps || {};
-            const rawList = pageProps.world?.onlinePlayers || pageProps.onlinePlayers || pageProps.players || [];
+          if (Array.isArray(rawList) && rawList.length > 0) {
+            players = rawList.map(p => ({
+              name: p.name || p.characterName,
+              level: Number(p.level || 0),
+              vocation: p.vocation || 'None',
+              world: this.worldName
+            }));
+          }
+        } catch (e) {}
+      }
 
-            if (Array.isArray(rawList)) {
-              players = rawList.map(p => ({
-                name: p.name || p.characterName,
-                level: Number(p.level || 0),
-                vocation: p.vocation || 'None',
-                world: p.world || targetWorld
-              }));
-            }
-          } catch (e) {}
+      // 2. Se o __NEXT_DATA__ não tiver o array, faz a extração das linhas da tabela HTML
+      if (!players.length) {
+        const rowRegex = /<tr[^>]*>[\s\S]*?<a[^>]*href="\/characters\/search\?name=[^"]*"[^>]*>([^<]+)<\/a>[\s\S]*?<td[^>]*>(\d+)<\/td>[\s\S]*?<td[^>]*>([^<]+)<\/td>/gi;
+        let match;
+
+        while ((match = rowRegex.exec(htmlText)) !== null) {
+          const name = match[1]?.trim();
+          const level = parseInt(match[2]?.trim() || '0', 10);
+          const vocation = match[3]?.trim() || 'None';
+
+          if (name && !isNaN(level)) {
+            players.push({
+              name,
+              level,
+              vocation,
+              world: this.worldName
+            });
+          }
         }
+      }
 
-        // 2. Se não achou no __NEXT_DATA__, faz scraping da tabela do HTML
-        if (!players.length) {
-          const rows = document.querySelectorAll('table tbody tr');
-          rows.forEach(row => {
-            const cols = row.querySelectorAll('td');
-            if (cols.length >= 2) {
-              const name = cols[0]?.textContent?.trim();
-              const level = parseInt(cols[1]?.textContent?.trim() || '0', 10);
-              const vocation = cols[2]?.textContent?.trim() || 'None';
-
-              if (name && !isNaN(level)) {
-                players.push({
-                  name,
-                  level,
-                  vocation,
-                  world: targetWorld
-                });
-              }
-            }
-          });
-        }
-
-        return players;
-      }, this.worldName);
-
-      // Garante filtragem RÍGIDA pelo mundo do .env
-      const filtered = onlinePlayers.filter(
-        p => p && p.name && String(p.world || this.worldName).toLowerCase() === this.worldName.toLowerCase()
-      );
-
-      reportSuccess();
-      return filtered;
+      return players;
 
     } catch (error) {
       console.error(`[RUBINOT API ERROR] getWorldOnline (${this.worldName}):`, error.message);
-      reportError();
       return [];
     }
   }
 
   /* -------------------------------------
-     INFORMATIVO E BUSCA DE PERSONAGEM
+     BUSCA DE PERSONAGEM
      ------------------------------------- */
   async getCharacterInformation(characterName) {
     try {
@@ -171,7 +183,7 @@ export default class TibiaAPI {
           })
           .filter(d => moment().diff(moment(d.time), 'minutes') <= RECENT_DEATH_WINDOW_MINUTES);
       } catch (err) {
-        // Falha silenciosa de mortes para não travar a busca
+        // Ignora erros secundários em mortes
       }
 
       return {
