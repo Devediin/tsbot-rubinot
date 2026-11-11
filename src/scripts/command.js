@@ -1,4 +1,3 @@
-import axios from 'axios';
 import moment from 'moment';
 import { canDo } from '../utils/permissions';
 import { formatHelpMessage } from '../utils/help';
@@ -9,6 +8,9 @@ import { lastDeathKillers } from '../api/crone/lists.js';
 import { getOnlineTrackerByName } from '../api/models/online-tracker.js';
 import { checkCooldown } from '../utils/cooldown';
 import { getGroupId } from '../utils/ts3-resolver';
+import TibiaAPI from '../api/tibia/index.js';
+
+const tibiaAPI = new TibiaAPI();
 
 if (!global.currentFocus) {
   global.currentFocus = null;
@@ -28,10 +30,6 @@ const executeCommand = async (command, teamspeak, msgAsList, cid) => (
   })
 );
 
-/**
- * Constrói a lista de grupos do usuário no formato esperado pelo canDo()
- * resolvendo Bot Admin / Bot Moderator dinamicamente pelo ts3-resolver.
- */
 const buildUserGroupsFromCache = (parsedServerGroups = []) => {
   const result = [];
 
@@ -61,7 +59,6 @@ export const proceesCommand = async (event = {}, teamspeak) => {
     const msgAsList = msg.split(' ');
     const command = msgAsList[0];
 
-    // Cooldown por usuário
     const clientUniqueId = propcache.client_unique_identifier || propcache.clid || client_nickname;
     const cooldownCheck = checkCooldown(command, clientUniqueId);
 
@@ -76,7 +73,6 @@ export const proceesCommand = async (event = {}, teamspeak) => {
           .map((group) => Number(group.trim()))
           .filter((group) => !Number.isNaN(group));
 
-    // Resolve grupos do usuário sem depender do Mongo
     const dbUserGroups = buildUserGroupsFromCache(parsedServerGroups);
 
     /* HELP */
@@ -124,14 +120,6 @@ ${killers.map(k => `• ${k}`).join('\n')}`
       );
     }
 
-    /* DESC */
-    if (command === '!desc') {
-      return invoker.message(
-`📜 Gere sua descrição no portal:
-https://spkteam.duckdns.org`
-      );
-    }
-
     /* LOOT */
     if (command === '!loot') {
       msgAsList.shift();
@@ -164,9 +152,7 @@ Log inválido ou incompleto.`
 
         response += '━━━━━━━━━━━━━━━━━━\n';
         response += `Total: [b]${totalKK}kk[/b]\n`;
-        response += `Cada jogador: [b]${perPlayerK}k[/b]\n\n`;
-        response += `📌 [color=#00AAFF]Quer registrar essa hunt no portal?[/color]\n`;
-        response += `Use: [b]!hunt nome da hunt[/b]`;
+        response += `Cada jogador: [b]${perPlayerK}k[/b]\n`;
 
         return invoker.message(response);
 
@@ -175,74 +161,7 @@ Log inválido ou incompleto.`
       }
     }
 
-    /* HUNT */
-    if (command === '!hunt') {
-      msgAsList.shift();
-      const huntName = msgAsList.join(' ').trim() || 'Hunt';
-
-      if (!global.lastLootResult) {
-        return invoker.message('❌ Nenhum loot processado. Use !loot antes de !hunt.');
-      }
-
-      try {
-        const HuntLog = require('../api/models/hunt-log').default;
-
-        await HuntLog.create({
-          name: huntName,
-          participants: global.lastLootResult.players || [],
-          totalProfit: global.lastLootResult.totalProfit || 0,
-          perPlayer: global.lastLootResult.perPlayer || 0,
-          duration: global.lastLootResult.duration || '00:00h',
-          profitPerHour: global.lastLootResult.profitPerHour || 0,
-          submittedBy: client_nickname,
-        });
-
-        return invoker.message(`✅ Hunt [b]${huntName}[/b] salva com sucesso! Acesse no portal: /hunts`);
-      } catch (error) {
-        console.error('[HUNT ERROR]', error);
-        return invoker.message('❌ Erro ao salvar a hunt.');
-      }
-    }
-
-    /* SPY */
-    if (command === '!spy') {
-      msgAsList.shift();
-      const name = msgAsList.join(' ').trim();
-
-      if (!name) {
-        return invoker.message('Use: !spy Nome');
-      }
-
-      try {
-        const response = await axios.get(
-          `https://api.tibiastalker.pl/api/tibia-stalker/v1/characters/${encodeURIComponent(name)}`
-        );
-
-        const data = response.data;
-
-        if (!data.possibleInvisibleCharacters ||
-            data.possibleInvisibleCharacters.length === 0) {
-          return invoker.message(`🔎 Nenhum secundário encontrado para ${name}.`);
-        }
-
-        const sorted = data.possibleInvisibleCharacters
-          .sort((a,b) => b.numberOfMatches - a.numberOfMatches)
-          .slice(0, 5);
-
-        return invoker.message(
-`🕵️ Possíveis personagens de [b]${name}[/b]:
-
-${sorted.map((p, i) =>
-  `${i === 0 ? '👑' : '•'} ${p.otherCharacterName} — ${p.numberOfMatches} registros`
-).join('\n')}`
-        );
-
-      } catch {
-        return invoker.message('❌ Erro ao consultar TibiaStalker.');
-      }
-    }
-
-    /* CHAR */
+    /* CHAR (RUBINOT NATIVO) */
     if (command === '!char') {
       msgAsList.shift();
       const name = msgAsList.join(' ').trim();
@@ -252,14 +171,11 @@ ${sorted.map((p, i) =>
       }
 
       try {
-        const resp = await axios.get(
-          `https://api.tibiadata.com/v4/character/${encodeURIComponent(name)}`
-        );
+        const charData = await tibiaAPI.getCharacterInformation(name);
+        const info = charData.info;
 
-        const info = resp.data.character.character;
-
-        if (!info) {
-          return invoker.message('❌ Personagem não encontrado.');
+        if (!info || !info.name) {
+          return invoker.message('❌ Personagem não encontrado no Rubinot.');
         }
 
         const tracker = await getOnlineTrackerByName(name);
@@ -282,65 +198,16 @@ ${sorted.map((p, i) =>
         }
 
         return invoker.message(
-`👤 [b]${name}[/b]
+`👤 [b]${info.name}[/b] (Rubinot)
 📊 Level: ${info.level}
 🛡 Vocação: ${info.vocation}
+🏰 Cidade: ${info.residence || 'Desconhecida'}
 🟢 Status: ${status}
 ⏱ Online hoje: ${onlineTime}`
         );
 
       } catch (error) {
-        return invoker.message('❌ Erro ao consultar personagem.');
-      }
-    }
-
-    /* CHECKPRICE */
-    if (command === '!checkprice') {
-      msgAsList.shift();
-      const fullInput = msgAsList.join(' ').trim();
-
-      if (!fullInput) {
-        return invoker.message('Use: !checkprice Nome do Item\nOu: !checkprice Nome do Item, Mundo');
-      }
-
-      try {
-        const { findItemByName, getItemPrice } = require('../api/data/tibiaMarket');
-
-        const parts = fullInput.split(',');
-        const itemName = parts[0].trim();
-        const server = parts[1] ? parts[1].trim() : 'Antica';
-
-        const item = await findItemByName(itemName);
-
-        if (!item) {
-          return invoker.message(`❌ Item não encontrado: ${itemName}`);
-        }
-
-        const price = await getItemPrice(item.id, server);
-
-        if (!price) {
-          return invoker.message(`❌ Sem dados de preço para: ${item.wiki_name} em ${server}`);
-        }
-
-        const formatK = (val) => {
-          if (!val || val === 0) return 'N/A';
-          if (val >= 1000000) return `${(val / 1000000).toFixed(2)}kk`;
-          if (val >= 1000) return `${(val / 1000).toFixed(1)}k`;
-          return `${val} gp`;
-        };
-
-        return invoker.message(
-`💰 [b]${item.wiki_name}[/b] (${server})
-━━━━━━━━━━━━━━━━━━
-📤 Venda: [b]${formatK(price.sell_offer)}[/b] (${price.sell_offers} ofertas)
-📥 Compra: [b]${formatK(price.buy_offer)}[/b] (${price.buy_offers} ofertas)
-📊 Média mensal venda: ${formatK(price.month_average_sell)}
-📊 Média mensal compra: ${formatK(price.month_average_buy)}`
-        );
-
-      } catch (error) {
-        console.error('[CHECKPRICE ERROR]', error.message || error);
-        return invoker.message('❌ Erro ao consultar preço.');
+        return invoker.message('❌ Erro ao consultar personagem no Rubinot.');
       }
     }
 
