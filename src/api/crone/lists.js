@@ -1,18 +1,11 @@
 import cron from 'node-cron';
 import moment from 'moment';
-import { capitalize } from 'lodash';
 import TibiaAPI from '../tibia';
 import Characters from '../models/characters';
-import Channels from '../models/channels';
 import Meta, {
   updateMeta,
   getDeathsCache,
   addDeathsCache,
-  removeOldDeathsCache,
-  getServerSaveStatus,
-  setServerSaveOffline,
-  setServerSaveOnline,
-  setServerSaveAnnounced,
 } from '../models/meta';
 import {
   upsertOnlineTracker,
@@ -39,8 +32,6 @@ import {
 } from '../../scripts/channels';
 import WarEvent from '../models/war-event';
 import { syncGuildsTask } from './guild-sync.js';
-import { shouldAlertDown, shouldAlertRecovery } from '../../utils/apiHealth';
-import { collectExpSnapshots } from './exp-tracker.js';
 
 export const lastDeathKillers = new Map();
 const { WORLD_NAME } = process.env;
@@ -144,13 +135,6 @@ const formatLevelMessage = ({ name, previousLevel, currentLevel, vocation, monit
   const emoji = getVocationEmoji(vocation);
   const levelsGained = Number(currentLevel) - Number(previousLevel);
   return `✨ 🆙 [${typeLabel}] ${emoji} [B]${name}[/B] upou de [B]${previousLevel}[/B] para [B]${currentLevel}[/B] (+${levelsGained})`;
-};
-
-const buildServerSaveMessage = ({ worldName, boostedCreature, boostedBoss }) => {
-  const lines = [`🟢 [B]${worldName}[/B] voltou do server save.`];
-  if (boostedCreature) lines.push(`🐉 Boosted Creature: [B]${boostedCreature}[/B]`);
-  if (boostedBoss) lines.push(`👹 Boosted Boss: [B]${boostedBoss}[/B]`);
-  return lines.join(' ');
 };
 
 const sortDescendingByLevel = (characters = []) => [...characters].sort((a, b) => Number(b.level) - Number(a.level));
@@ -292,9 +276,6 @@ const updateRecentlyOfflineMap = (onlinePlayerNames = new Set()) => {
   previousOnlineNames = new Set(onlinePlayerNames);
 };
 
-/* -------------------
-LEVEL UP PROCESS
---------------------- */
 const processLevelUps = async (playersOnline = [], friendCharacters = [], teamspeak) => {
   const friendNames = new Set(friendCharacters.map(({ characterName }) => characterName.toLowerCase()));
 
@@ -349,9 +330,6 @@ const processLevelUps = async (playersOnline = [], friendCharacters = [], teamsp
   }
 };
 
-/* -------------------
-DEATH CACHE & MONITORING (RUBINOT NATIVO)
---------------------- */
 const getDeathCacheKey = ({ characterName, time }) => `${characterName}::${time}`;
 
 const processRubinotGlobalDeaths = async (teamspeak, enemyCharacters = [], friendCharacters = []) => {
@@ -377,7 +355,7 @@ const processRubinotGlobalDeaths = async (teamspeak, enemyCharacters = [], frien
       const isEnemy = enemyMap.has(victimLower);
       const isFriend = friendMap.has(victimLower);
 
-      if (!isEnemy && !isFriend) continue; // Só notifica para Amigos ou Inimigos da Guild
+      if (!isEnemy && !isFriend) continue;
 
       const type = isEnemy ? 'enemy' : 'friend';
       const timestampMs = death.time ? Number(death.time) * 1000 : Date.now();
@@ -394,7 +372,6 @@ const processRubinotGlobalDeaths = async (teamspeak, enemyCharacters = [], frien
         killers.push({ name: death.mostdamage_by, player: Boolean(death.mostdamage_is_player) });
       }
 
-      // Salva o WarEvent no MongoDB (Alimenta o Dashboard de Guerra)
       try {
         await WarEvent.create({
           characterName: victimName,
@@ -429,9 +406,6 @@ const processRubinotGlobalDeaths = async (teamspeak, enemyCharacters = [], frien
   }
 };
 
-/* -------------------
-START TASKS (CRON JOBS)
---------------------- */
 export const startTasks = (teamspeak) => {
   const fastTask = cron.schedule('0-59/5 * * * * *', async () => {
     if (isFastTaskRunning) return;
@@ -450,7 +424,6 @@ export const startTasks = (teamspeak) => {
 
       const onlinePlayerNames = new Set(playersOnline.map(({ name }) => name));
 
-      // --- RASTREIO DE FOCO ---
       if (!global.focusOnlineState) global.focusOnlineState = false;
       const focusCharacter = await Characters.findOne({ isFocus: true });
 
@@ -469,7 +442,6 @@ export const startTasks = (teamspeak) => {
 
       updateRecentlyOfflineMap(onlinePlayerNames);
 
-      // Rastreio e envio de Mortes do Rubinot em Tempo Real
       const killsToPoke = await processRubinotGlobalDeaths(teamspeak, enemyCharacters, friendCharacters);
 
       if (killsToPoke.length > 0) {
@@ -536,7 +508,7 @@ export const startTasks = (teamspeak) => {
           `🏹 Royal Paladins: [b]${rps.length}[/b]\n` +
           `🌿 Elder Druids: [b]${eds.length}[/b]\n` +
           `🔥 Master Sorcerers: [b]${mss.length}[/b]\n` +
-          `❔ No Vocation: [b]${nons.length}[/b]\n`;
+          `PB No Vocation: [b]${nons.length}[/b]\n`;
 
         const neutralSummaryData = {
           online: neutralOnline,
@@ -545,7 +517,7 @@ export const startTasks = (teamspeak) => {
         };
         await updateChannel(teamspeak, 'neutral', neutralSummaryData, channelListsName);
         const neutralPages = paginateList(automaticNeutralData.online, NEUTRAL_PAGE_SIZE);
-        const neutralParentChannel = await Channels.findOne({ type: 'neutral' });
+        
         for (let i = 0; i < neutralPages.length; i += 1) {
           const page = neutralPages[i];
           const start = i * NEUTRAL_PAGE_SIZE + 1;
@@ -553,7 +525,7 @@ export const startTasks = (teamspeak) => {
           const pageData = { online: page, dbCharacters: page.map(({ name }) => ({ characterName: name, type: 'neutral-auto' })) };
           const { description } = await generateDescription(pageData, true);
           const rangeLabel = `${start}-${end}`;
-          await upsertNeutralPageChannel(teamspeak, i, rangeLabel, description, neutralParentChannel);
+          await upsertNeutralPageChannel(teamspeak, i, rangeLabel, description);
         }
         await deleteUnusedNeutralPageChannels(teamspeak, neutralPages.map((_, index) => index));
         await syncRegistrationGroups(teamspeak);
@@ -569,7 +541,6 @@ export const startTasks = (teamspeak) => {
   fastTask.start();
   neutralTask.start();
 
-  // Sincronização Automática de Guildas
   cron.schedule('0 * * * *', async () => {
     if (!teamspeak) return;
     console.log('[CRON] Buscando guilds para sincronização Rubinot...');
