@@ -32,14 +32,13 @@ async function getStealthPage() {
 
 export default class TibiaAPI {
   constructor({ worldName } = {}) {
-    this.worldName = worldName || process.env.WORLD_NAME || '';
+    this.worldName = worldName || process.env.WORLD_NAME || 'Infernum I';
   }
 
   async requestApi(endpoint) {
     try {
       const page = await getStealthPage();
 
-      // Utiliza sintaxe de Promises puras (.then) para evitar que o Babel injete ajudantes async/await no contexto do navegador
       const result = await page.evaluate((path) => {
         return fetch(path)
           .then(function (res) {
@@ -66,6 +65,80 @@ export default class TibiaAPI {
     } catch (error) {
       reportError();
       throw error;
+    }
+  }
+
+  /* -------------------------------------
+     PLAYERS ONLINE (FILTRADO POR MUNDO)
+     ------------------------------------- */
+  async getWorldOnline() {
+    try {
+      const page = await getStealthPage();
+      const worldUrl = `${RUBINOT_BASE_URL}/worlds/${encodeURIComponent(this.worldName)}`;
+
+      // Navega até a página específica do mundo do .env (ex: Infernum I)
+      await page.goto(worldUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+
+      // Extrai os dados dos jogadores online do estado do Next.js
+      const onlinePlayers = await page.evaluate((targetWorld) => {
+        let players = [];
+
+        // 1. Tenta extrair do __NEXT_DATA__
+        const nextDataEl = document.getElementById('__NEXT_DATA__');
+        if (nextDataEl) {
+          try {
+            const parsed = JSON.parse(nextDataEl.textContent);
+            const pageProps = parsed?.props?.pageProps || {};
+            const rawList = pageProps.world?.onlinePlayers || pageProps.onlinePlayers || pageProps.players || [];
+
+            if (Array.isArray(rawList)) {
+              players = rawList.map(p => ({
+                name: p.name || p.characterName,
+                level: Number(p.level || 0),
+                vocation: p.vocation || 'None',
+                world: p.world || targetWorld
+              }));
+            }
+          } catch (e) {}
+        }
+
+        // 2. Se não achou no __NEXT_DATA__, faz scraping da tabela do HTML
+        if (!players.length) {
+          const rows = document.querySelectorAll('table tbody tr');
+          rows.forEach(row => {
+            const cols = row.querySelectorAll('td');
+            if (cols.length >= 2) {
+              const name = cols[0]?.textContent?.trim();
+              const level = parseInt(cols[1]?.textContent?.trim() || '0', 10);
+              const vocation = cols[2]?.textContent?.trim() || 'None';
+
+              if (name && !isNaN(level)) {
+                players.push({
+                  name,
+                  level,
+                  vocation,
+                  world: targetWorld
+                });
+              }
+            }
+          });
+        }
+
+        return players;
+      }, this.worldName);
+
+      // Garante filtragem RÍGIDA pelo mundo do .env
+      const filtered = onlinePlayers.filter(
+        p => p && p.name && String(p.world || this.worldName).toLowerCase() === this.worldName.toLowerCase()
+      );
+
+      reportSuccess();
+      return filtered;
+
+    } catch (error) {
+      console.error(`[RUBINOT API ERROR] getWorldOnline (${this.worldName}):`, error.message);
+      reportError();
+      return [];
     }
   }
 
@@ -142,25 +215,6 @@ export default class TibiaAPI {
     }
   }
 
-  /* -------------------------------------
-     MUNDOS E PLAYERS ONLINE
-     ------------------------------------- */
-  async getWorldOnline() {
-    try {
-      const data = await this.requestApi('/api/worlds');
-      const worlds = data.worlds || [];
-      
-      const currentWorld = worlds.find(
-        w => w.name && w.name.toLowerCase() === this.worldName.toLowerCase()
-      );
-
-      return Array.isArray(currentWorld?.online_players) ? currentWorld.online_players : [];
-    } catch (error) {
-      console.error(`[RUBINOT API ERROR] getWorldOnline (${this.worldName}):`, error.message);
-      throw error;
-    }
-  }
-
   async getWorldOverview() {
     try {
       const data = await this.requestApi('/api/worlds');
@@ -173,75 +227,14 @@ export default class TibiaAPI {
       return {
         name: currentWorld.name || this.worldName,
         onlineCount: currentWorld.playersOnline || 0,
-        onlinePlayers: currentWorld.online_players || [],
+        onlinePlayers: [],
         pvpType: currentWorld.pvpTypeLabel || currentWorld.pvpType || 'Open PvP',
-        worldType: currentWorld.worldType || 'green',
+        worldType: currentWorld.worldType || 'yellow',
         creationDate: currentWorld.creationDate ? moment.unix(Number(currentWorld.creationDate)).format('YYYY-MM-DD') : null,
         locked: Boolean(currentWorld.locked)
       };
     } catch (error) {
       console.error(`[RUBINOT API ERROR] getWorldOverview (${this.worldName}):`, error.message);
-      throw error;
-    }
-  }
-
-  /* -------------------------------------
-     CRIATURAS E BOSSES BOOSTADOS
-     ------------------------------------- */
-  async getBoostedCreature() {
-    try {
-      const data = await this.requestApi('/api/boosted');
-      const creature = data.creature || data.boosted_creature || {};
-      return {
-        name: creature.name || 'Desconhecido',
-        image: creature.image_url || creature.image || ''
-      };
-    } catch (e) {
-      return { name: 'Desconhecido', image: '' };
-    }
-  }
-
-  async getBoostedBoss() {
-    try {
-      const data = await this.requestApi('/api/boosted');
-      const boss = data.boss || data.boosted_boss || {};
-      return {
-        name: boss.name || 'Desconhecido',
-        image: boss.image_url || boss.image || ''
-      };
-    } catch (e) {
-      return { name: 'Desconhecido', image: '' };
-    }
-  }
-
-  /* -------------------------------------
-     HIGHSCORES / RANKING
-     ------------------------------------- */
-  async getHighscores(page = 1) {
-    try {
-      const data = await this.requestApi(`/api/highscores?page=${page}`);
-      const players = data.players || [];
-
-      const filteredPlayers = this.worldName
-        ? players.filter(p => p.worldName && p.worldName.toLowerCase() === this.worldName.toLowerCase())
-        : players;
-
-      return {
-        data: {
-          highscores: {
-            highscores_list: filteredPlayers.map(p => ({
-              rank: p.rank,
-              name: p.name,
-              vocation: p.vocation,
-              world: p.worldName,
-              level: p.level,
-              value: p.value
-            }))
-          }
-        }
-      };
-    } catch (error) {
-      console.error(`[RUBINOT API ERROR] getHighscores (Página ${page}):`, error.message);
       throw error;
     }
   }
