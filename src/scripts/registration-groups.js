@@ -11,9 +11,10 @@ function normalizeDescription(description = '') {
     .trim();
 }
 
+// BUSCA EXCLUSIVA PELA TAG "Rubinot: NomeDoChar"
 function extractMain(description = '') {
   const normalized = normalizeDescription(description);
-  const match = normalized.match(/Main:\s*([^|#-]+)/i);
+  const match = normalized.match(/Rubinot:\s*([^|#-]+)/i);
   return match ? match[1].trim() : null;
 }
 
@@ -53,6 +54,7 @@ async function getCurrentGroups(teamspeak, clid) {
 }
 
 export const syncRegistrationGroups = async (teamspeak) => {
+  if (!teamspeak) return;
 
   const clients = await teamspeak.clientList({ client_type: 0 });
 
@@ -66,7 +68,6 @@ export const syncRegistrationGroups = async (teamspeak) => {
   const onlineNames = new Set(worldOnline.map(p => p.name));
 
   for (const client of clients) {
-
     try {
       const clid = client.clid || (client.propcache && client.propcache.clid);
       if (!clid) continue;
@@ -80,9 +81,9 @@ export const syncRegistrationGroups = async (teamspeak) => {
 
       const main = extractMain(desc);
 
-      console.log(`[REGSYNC] Cliente: ${nick} | desc: "${desc}" | main: "${main}"`);
+      if (!dbid || !main) continue; // Ignora quem não tem Rubinot: na descrição
 
-      if (!dbid || !main) continue;
+      console.log(`[REGSYNC RUBINOT] Cliente: ${nick} | desc: "${desc}" | main Rubinot: "${main}"`);
 
       const char = await tibiaAPI.getCharacterInformation(main);
       if (!char || !char.info) continue;
@@ -92,7 +93,7 @@ export const syncRegistrationGroups = async (teamspeak) => {
       const lvlName = getLevelGroupName(level);
       const isOnline = onlineNames.has(main);
 
-      console.log(`[REGSYNC] ${main} | vocation: ${vocation} (${vocName}) | level: ${level} (${lvlName}) | online: ${isOnline}`);
+      console.log(`[REGSYNC RUBINOT] ${main} | vocation: ${vocation} (${vocName}) | level: ${level} (${lvlName}) | online: ${isOnline}`);
 
       let currentGroups = await getCurrentGroups(teamspeak, clid);
 
@@ -161,7 +162,7 @@ export const syncRegistrationGroups = async (teamspeak) => {
       }
 
     } catch (err) {
-      console.error('[REGSYNC] Erro no cliente:', err.message);
+      console.error('[REGSYNC RUBINOT] Erro no cliente:', err.message);
     }
   }
 };
