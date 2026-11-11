@@ -6,26 +6,21 @@ import { proceesCommand } from '../scripts/command';
 import { sendJoinMessage } from '../scripts/client';
 import { loadTS3Cache } from '../utils/ts3-resolver';
 
-const {
-  HOST, TS3_HOST,
-  QUERY_PORT, TS3_QUERY_PORT,
-  PASSWORD, TS3_PASSWORD,
-  SERVER_PORT, TS3_SERVER_PORT,
-  LOGIN_NAME, TS3_USERNAME,
-  TS3_NICKNAME,
-} = process.env;
-
-const host = TS3_HOST || HOST || '127.0.0.1';
-const queryport = Number(TS3_QUERY_PORT || QUERY_PORT || 10011);
-const serverport = Number(TS3_SERVER_PORT || SERVER_PORT || 9987);
-const username = TS3_USERNAME || LOGIN_NAME || 'serveradmin';
-const password = TS3_PASSWORD || PASSWORD;
-const nickname = TS3_NICKNAME || BOT_NAME || 'RubinotBot';
-
 export default async (props = {}) => {
-  return new Promise((resolve, reject) => {
-    console.log(`[TS3 CONNECT] Conectando a ${host}:${queryport} como "${nickname}" (User: ${username})...`);
+  const host = process.env.TS3_HOST || process.env.HOST || '127.0.0.1';
+  const queryport = Number(process.env.TS3_QUERY_PORT || process.env.QUERY_PORT || 10011);
+  const serverport = Number(process.env.TS3_SERVER_PORT || process.env.SERVER_PORT || 9987);
+  const username = process.env.TS3_USERNAME || process.env.LOGIN_NAME || 'serveradmin';
+  const password = process.env.TS3_PASSWORD || process.env.PASSWORD;
+  const nickname = process.env.TS3_NICKNAME || BOT_NAME || 'RubinotBot';
 
+  console.log(`[TS3 CONFIG] Host: ${host}:${queryport} | ServerPort: ${serverport} | User: ${username} | PassPresente: ${!!password} | Nick: ${nickname}`);
+
+  if (!password) {
+    throw new Error('TS3_PASSWORD (ou PASSWORD) não foi encontrada no arquivo .env!');
+  }
+
+  return new Promise((resolve, reject) => {
     const teamspeak = new TeamSpeak({
       host,
       username,
@@ -42,17 +37,29 @@ export default async (props = {}) => {
 
     teamspeak.on('ready', async () => {
       try {
-        console.log(`[TS3 READY] Conexão estabelecida e autenticada com sucesso!`);
+        console.log('[TS3 READY] Conexão Query estabelecida.');
+
+        // Força a seleção do servidor virtual 1 / porta 9987
+        try {
+          await teamspeak.useByPort(serverport);
+        } catch (e) {
+          // Ignora se já estiver na porta correta
+        }
+
+        const who = await teamspeak.whoami();
+        const serverId = who.virtualserver_id || who.virtualserverId;
+        const loginUser = who.client_login_name || who.clientLoginName || 'Desconhecido';
+        
+        console.log(`[TS3 WHOAMI] Conectado no Server Virtual ID: ${serverId} como usuario "${loginUser}"`);
 
         // Carrega o cache de grupos e canais do TS3
         await loadTS3Cache(teamspeak);
 
-        // Registra os eventos de escuta do TS3
+        // Registra os eventos do TS3
         await teamspeak.registerEvent('textprivate');
         await teamspeak.registerEvent('server');
         await teamspeak.registerEvent('channel', 0);
 
-        // Inicia as tarefas de sincronização em segundo plano
         startTasks(teamspeak);
 
         if (typeof startTwitchTask === 'function') {
@@ -62,7 +69,7 @@ export default async (props = {}) => {
         console.log('✅ TS3 cache e crons iniciados com sucesso!');
         resolve(teamspeak);
       } catch (error) {
-        console.error('❌ Erro durante a inicialização no ready:', error.message || error);
+        console.error('❌ Erro no ready do TS3:', error.message || error);
         reject(error);
       }
     });
