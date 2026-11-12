@@ -10,44 +10,34 @@ const RECENT_DEATH_WINDOW_MINUTES = 30;
 
 let browserInstance = null;
 let activePage = null;
-let isInitializing = false;
+let isNavigating = false;
 
-// Garante que o navegador seja iniciado e mantido em uma página estável
+// Cache do World Online para evitar recarregar a página a cada 5 segundos
+let onlineCache = {
+  timestamp: 0,
+  players: []
+};
+
 async function getStealthPage() {
   if (browserInstance && activePage && !activePage.isClosed()) {
     return activePage;
   }
 
-  if (isInitializing) {
-    while (isInitializing) {
-      await new Promise(resolve => setTimeout(resolve, 200));
-    }
-    if (activePage && !activePage.isClosed()) return activePage;
+  if (browserInstance) {
+    try { await browserInstance.close(); } catch (e) {}
   }
 
-  isInitializing = true;
-  try {
-    if (browserInstance) {
-      try { await browserInstance.close(); } catch (e) {}
-    }
+  browserInstance = await puppeteer.launch({
+    headless: 'new',
+    args: ['--no-sandbox', '--disable-setuid-sandbox']
+  });
 
-    browserInstance = await puppeteer.launch({
-      headless: 'new',
-      args: ['--no-sandbox', '--disable-setuid-sandbox']
-    });
+  activePage = await browserInstance.newPage();
+  await activePage.setUserAgent(
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+  );
 
-    activePage = await browserInstance.newPage();
-    await activePage.setUserAgent(
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-    );
-
-    await activePage.goto(RUBINOT_BASE_URL, { waitUntil: 'networkidle2', timeout: 30000 });
-  } catch (err) {
-    console.error('[RUBINOT BROWSER INIT ERROR]', err.message);
-  } finally {
-    isInitializing = false;
-  }
-
+  await activePage.goto(RUBINOT_BASE_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
   return activePage;
 }
 
@@ -56,11 +46,9 @@ export default class TibiaAPI {
     this.worldName = worldName || process.env.WORLD_NAME || 'Infernum I';
   }
 
-  // Executa requisições via fetch interno SEM NUNCA usar page.goto()
-  async fetchInternal(path) {
+  async requestApi(endpoint) {
     try {
       const page = await getStealthPage();
-      if (!page) throw new Error('Não foi possível obter a página do Puppeteer.');
 
       const result = await page.evaluate((targetPath) => {
         return fetch(targetPath)
@@ -72,85 +60,90 @@ export default class TibiaAPI {
           .catch(function (err) {
             return { error: err.message };
           });
-      }, path);
+      }, endpoint);
 
-      if (result.error || !result.status || result.status !== 200) {
+      if (result.error || result.status !== 200) {
         reportError();
-        throw new Error(`HTTP ${result.status || 'ERROR'} ao buscar ${path}`);
+        throw new Error(`API Rubinot retornou status HTTP ${result.status || 'ERROR'}`);
       }
 
       reportSuccess();
-      return result.text;
+      return JSON.parse(result.text);
+
     } catch (error) {
       reportError();
       throw error;
     }
   }
 
-  async requestApi(endpoint) {
-    const rawText = await this.fetchInternal(endpoint);
-    try {
-      return JSON.parse(rawText);
-    } catch (e) {
-      throw new Error(`Resposta inválida da API Rubinot em ${endpoint}`);
-    }
-  }
-
   /* -------------------------------------
-     PLAYERS ONLINE (EXCLUSIVO DO SEU MUNDO)
+     PLAYERS ONLINE (CAPTURA VIA DOM DO INFERNUM I)
      ------------------------------------- */
   async getWorldOnline() {
+    const now = Date.now();
+
+    // Retorna do cache se a leitura foi feita há menos de 30 segundos
+    if (onlineCache.players.length > 0 && (now - onlineCache.timestamp) < 30000) {
+      return onlineCache.players;
+    }
+
+    if (isNavigating) {
+      return onlineCache.players;
+    }
+
+    isNavigating = true;
+
     try {
-      const worldPath = `/worlds/${encodeURIComponent(this.worldName)}`;
-      const htmlText = await this.fetchInternal(worldPath);
+      const page = await getStealthPage();
+      const worldUrl = `${RUBINOT_BASE_URL}/worlds/${encodeURIComponent(this.worldName)}`;
 
-      let players = [];
+      await page.goto(worldUrl, { waitUntil: 'networkidle0', timeout: 30000 });
 
-      // 1. Tenta extrair do objeto __NEXT_DATA__
-      const nextDataMatch = htmlText.match(/<script id="__NEXT_DATA__" type="application\/json">(.*?)<\/script>/s);
-      if (nextDataMatch && nextDataMatch[1]) {
-        try {
-          const nextData = JSON.parse(nextDataMatch[1]);
-          const pageProps = nextData?.props?.pageProps || {};
-          const rawList = pageProps.world?.onlinePlayers || pageProps.onlinePlayers || pageProps.players || pageProps.online_players || [];
+      // Extrai os 865+ jogadores da tabela renderizada na tela
+      const players = await page.evaluate((targetWorld) => {
+        const rows = Array.from(document.querySelectorAll('table tbody tr, tr'));
+        const onlineList = [];
 
-          if (Array.isArray(rawList) && rawList.length > 0) {
-            players = rawList.map(p => ({
-              name: p.name || p.characterName,
-              level: Number(p.level || 0),
-              vocation: p.vocation || 'None',
-              world: this.worldName
-            }));
-          }
-        } catch (e) {}
-      }
+        for (const row of rows) {
+          const cells = Array.from(row.querySelectorAll('td'));
+          if (cells.length >= 3) {
+            const name = cells[0]?.innerText?.trim();
+            const levelStr = cells[1]?.innerText?.trim() || '0';
+            const vocation = cells[2]?.innerText?.trim();
 
-      // 2. Se o __NEXT_DATA__ não tiver o array, faz a extração das linhas da tabela HTML
-      if (!players.length) {
-        const rowRegex = /<tr[^>]*>[\s\S]*?<a[^>]*href="\/characters\/search\?name=[^"]*"[^>]*>([^<]+)<\/a>[\s\S]*?<td[^>]*>(\d+)<\/td>[\s\S]*?<td[^>]*>([^<]+)<\/td>/gi;
-        let match;
+            const level = parseInt(levelStr.replace(/\D/g, ''), 10);
 
-        while ((match = rowRegex.exec(htmlText)) !== null) {
-          const name = match[1]?.trim();
-          const level = parseInt(match[2]?.trim() || '0', 10);
-          const vocation = match[3]?.trim() || 'None';
-
-          if (name && !isNaN(level)) {
-            players.push({
-              name,
-              level,
-              vocation,
-              world: this.worldName
-            });
+            if (name && !isNaN(level) && level > 0 && vocation) {
+              onlineList.push({
+                name,
+                level,
+                vocation,
+                world: targetWorld
+              });
+            }
           }
         }
+
+        return onlineList;
+      }, this.worldName);
+
+      if (players.length > 0) {
+        onlineCache = {
+          timestamp: now,
+          players
+        };
+        console.log(`[RUBINOT API] ${players.length} jogadores online capturados em ${this.worldName}`);
+        reportSuccess();
       }
 
-      return players;
+      return onlineCache.players;
 
     } catch (error) {
       console.error(`[RUBINOT API ERROR] getWorldOnline (${this.worldName}):`, error.message);
-      return [];
+      reportError();
+      return onlineCache.players;
+    } finally {
+      isNavigating = false;
     }
   }
 
@@ -183,7 +176,7 @@ export default class TibiaAPI {
           })
           .filter(d => moment().diff(moment(d.time), 'minutes') <= RECENT_DEATH_WINDOW_MINUTES);
       } catch (err) {
-        // Ignora erros secundários em mortes
+        // Ignora falha secundaria
       }
 
       return {
