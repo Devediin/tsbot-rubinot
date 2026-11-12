@@ -4,9 +4,9 @@ import ExpSnapshot from '../models/exp-snapshot';
 import momentTimezone from 'moment-timezone';
 
 const { WORLD_NAME } = process.env;
-const tibiaAPI = new TibiaAPI({ worldName: WORLD_NAME });
+const tibiaAPI = new TibiaAPI({ worldName: WORLD_NAME || 'Infernum I' });
 
-// Cache em memória para consulta rápida na montagem do canal
+// Cache em memória para consulta rápida na montagem das descrições dos canais
 global.dailyExpCache = {};
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -15,105 +15,117 @@ export const collectExpSnapshots = async () => {
   try {
     const today = momentTimezone.tz('America/Sao_Paulo').format('YYYY-MM-DD');
 
-    // Verifica se já coletou hoje
-    const alreadyCollected = await ExpSnapshot.findOne({ dateKey: today });
-    if (alreadyCollected) {
-      console.log(`[EXP TRACKER] Snapshot de ${today} já existe. Pulando coleta.`);
-      await buildDailyExpCache(today);
-      return;
-    }
+    console.log(`[EXP TRACKER RUBINOT] Verificando snapshot de experiência para: ${today}`);
 
-    console.log('[EXP TRACKER] Iniciando coleta de highscores...');
-
-    // Busca friends e enemies do banco
+    // Busca amigos e inimigos cadastrados no banco do Rubinot
     const friends = await Characters.find({ type: 'friend', characterName: { $exists: true, $ne: null } });
     const enemies = await Characters.find({ type: 'enemy', characterName: { $exists: true, $ne: null } });
 
     const monitoredNames = {};
-    friends.forEach(c => { monitoredNames[c.characterName.toLowerCase()] = 'friend'; });
-    enemies.forEach(c => { monitoredNames[c.characterName.toLowerCase()] = 'enemy'; });
+    friends.forEach(c => { if (c.characterName) monitoredNames[c.characterName.toLowerCase()] = 'friend'; });
+    enemies.forEach(c => { if (c.characterName) monitoredNames[c.characterName.toLowerCase()] = 'enemy'; });
 
-    // Percorre as 20 páginas do highscore
+    const monitoredCount = Object.keys(monitoredNames).length;
+    if (monitoredCount === 0) {
+      console.log('[EXP TRACKER RUBINOT] Nenhum personagem monitorado cadastrado.');
+      await buildDailyExpCache(today);
+      return;
+    }
+
+    console.log(`[EXP TRACKER RUBINOT] Monitorando ${monitoredCount} personagens. Coletando ranking de EXP...`);
+
     const snapshots = [];
 
-    for (let page = 1; page <= 20; page++) {
+    // Coleta até 15 páginas do ranking do Rubinot
+    for (let page = 1; page <= 15; page++) {
       try {
-        const { data } = await tibiaAPI.getHighscores(page);
-        const list = data?.highscores?.highscore_list || [];
+        const response = await tibiaAPI.getHighscores(page);
+        const list = response?.data?.highscores?.highscore_list || response?.data?.highscores?.highscores_list || [];
+
+        if (!list || list.length === 0) break;
 
         for (const entry of list) {
+          if (!entry || !entry.name) continue;
+
           const nameLower = entry.name.toLowerCase();
 
           if (monitoredNames[nameLower]) {
             snapshots.push({
               name: entry.name,
               dateKey: today,
-              rank: entry.rank,
-              level: entry.level,
-              experience: entry.value,
+              rank: Number(entry.rank || 0),
+              level: Number(entry.level || 0),
+              experience: Number(entry.value || entry.experience || 0),
               type: monitoredNames[nameLower],
             });
           }
         }
-
-        console.log(`[EXP TRACKER] Página ${page}/20 processada. Encontrados até agora: ${snapshots.length}`);
       } catch (e) {
-        console.error(`[EXP TRACKER] Erro na página ${page}:`, e.message || e);
+        console.error(`[EXP TRACKER RUBINOT] Erro na página ${page}:`, e.message || e);
       }
 
-      // Delay entre páginas pra não tomar rate limit
-      await delay(1500);
+      await delay(800);
     }
 
-    // Salva no banco
+    // Salva ou atualiza os snapshots no banco MongoDB do Rubinot
     for (const snap of snapshots) {
       try {
         await ExpSnapshot.findOneAndUpdate(
           { name: snap.name, dateKey: snap.dateKey },
           snap,
-          { upsert: true }
+          { upsert: true, new: true }
         );
-      } catch (e) {}
+      } catch (e) {
+        console.error(`[EXP TRACKER RUBINOT] Erro salvando snapshot (${snap.name}):`, e.message);
+      }
     }
 
-    console.log(`[EXP TRACKER] Coleta finalizada. ${snapshots.length} personagens salvos.`);
+    console.log(`[EXP TRACKER RUBINOT] Coleta finalizada. ${snapshots.length} personagens salvos.`);
 
-    // Gera o cache de diferenças
     await buildDailyExpCache(today);
 
   } catch (error) {
-    console.error('[EXP TRACKER ERROR]', error);
+    console.error('[EXP TRACKER RUBINOT ERROR]', error.message || error);
   }
 };
 
-const buildDailyExpCache = async (today) => {
+export const buildDailyExpCache = async (todayStr) => {
   try {
+    const today = todayStr || momentTimezone.tz('America/Sao_Paulo').format('YYYY-MM-DD');
     const yesterday = momentTimezone.tz('America/Sao_Paulo').subtract(1, 'day').format('YYYY-MM-DD');
 
     const todaySnaps = await ExpSnapshot.find({ dateKey: today });
     const yesterdaySnaps = await ExpSnapshot.find({ dateKey: yesterday });
 
     const yesterdayMap = {};
-    yesterdaySnaps.forEach(s => { yesterdayMap[s.name.toLowerCase()] = s; });
+    yesterdaySnaps.forEach(s => { if (s.name) yesterdayMap[s.name.toLowerCase()] = s; });
 
     const cache = {};
 
     for (const snap of todaySnaps) {
-      const prev = yesterdayMap[snap.name.toLowerCase()];
+      if (!snap.name) continue;
+      const key = snap.name.toLowerCase();
+      const prev = yesterdayMap[key];
 
-      if (prev) {
-        cache[snap.name.toLowerCase()] = {
-          expDiff: snap.experience - prev.experience,
-          rankDiff: prev.rank - snap.rank, // positivo = subiu no rank
-          levelDiff: snap.level - prev.level,
+      if (prev && prev.experience > 0) {
+        cache[key] = {
+          expDiff: Number(snap.experience) - Number(prev.experience),
+          rankDiff: Number(prev.rank) - Number(snap.rank),
+          levelDiff: Number(snap.level) - Number(prev.level),
+        };
+      } else {
+        cache[key] = {
+          expDiff: 0,
+          rankDiff: 0,
+          levelDiff: 0,
         };
       }
     }
 
     global.dailyExpCache = cache;
-    console.log(`[EXP TRACKER] Cache de exp diária montado. ${Object.keys(cache).length} personagens com dados.`);
+    console.log(`[EXP TRACKER RUBINOT] Cache de EXP montado com sucesso! (${Object.keys(cache).length} registros)`);
 
   } catch (error) {
-    console.error('[EXP TRACKER CACHE ERROR]', error);
+    console.error('[EXP TRACKER CACHE ERROR]', error.message || error);
   }
 };
