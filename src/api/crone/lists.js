@@ -32,13 +32,14 @@ import {
 } from '../../scripts/channels';
 import WarEvent from '../models/war-event';
 import { syncGuildsTask } from './guild-sync.js';
+import { collectExpSnapshots } from './exp-tracker.js';
 
 export const lastDeathKillers = new Map();
 const { WORLD_NAME } = process.env;
 const NEUTRAL_PAGE_SIZE = 50;
 const RECENT_OFFLINE_DEATH_WINDOW_SECONDS = 180;
 
-const tibiaAPI = new TibiaAPI({ worldName: WORLD_NAME });
+const tibiaAPI = new TibiaAPI({ worldName: WORLD_NAME || 'Infernum I' });
 let isFastTaskRunning = false;
 let isSlowTaskRunning = false;
 const announcedLevelUps = new Map();
@@ -407,6 +408,9 @@ const processRubinotGlobalDeaths = async (teamspeak, enemyCharacters = [], frien
 };
 
 export const startTasks = (teamspeak) => {
+  // Coleta inicial dos dados de EXP ao ligar o bot
+  collectExpSnapshots();
+
   const fastTask = cron.schedule('0-59/5 * * * * *', async () => {
     if (isFastTaskRunning) return;
     isFastTaskRunning = true;
@@ -517,7 +521,7 @@ export const startTasks = (teamspeak) => {
         };
         await updateChannel(teamspeak, 'neutral', neutralSummaryData, channelListsName);
         const neutralPages = paginateList(automaticNeutralData.online, NEUTRAL_PAGE_SIZE);
-        
+
         for (let i = 0; i < neutralPages.length; i += 1) {
           const page = neutralPages[i];
           const start = i * NEUTRAL_PAGE_SIZE + 1;
@@ -541,6 +545,7 @@ export const startTasks = (teamspeak) => {
   fastTask.start();
   neutralTask.start();
 
+  // Cron de sincronização de Guildas
   cron.schedule('0 * * * *', async () => {
     if (!teamspeak) return;
     console.log('[CRON] Buscando guilds para sincronização Rubinot...');
@@ -549,5 +554,11 @@ export const startTasks = (teamspeak) => {
 
     for (const g of friendGuilds) { if (g) await syncGuildsTask(teamspeak, g, 'friend'); }
     for (const g of enemyGuilds) { if (g) await syncGuildsTask(teamspeak, g, 'enemy'); }
+  });
+
+  // Cron diário pós Server Save do Rubinot (10:05 BRT) para atualizar EXP ganha/perdida
+  cron.schedule('5 10 * * *', async () => {
+    console.log('[CRON] Coletando snapshots diários de EXP pós Server Save...');
+    await collectExpSnapshots();
   });
 };
