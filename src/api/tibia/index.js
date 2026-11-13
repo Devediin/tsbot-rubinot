@@ -230,23 +230,107 @@ export default class TibiaAPI {
   }
 
   /* -------------------------------------
-     INFORMAÇÕES DE GUILD
+     INFORMAÇÕES DE GUILD (API + DOM SCRAPING)
      ------------------------------------- */
   async getGuildInformation(guildName) {
-    try {
-      const data = await this.requestApi('/api/guilds');
-      const guildsList = data.guilds || [];
-      
-      const targetGuild = guildsList.find(
-        g => g.name && g.name.toLowerCase() === guildName.toLowerCase()
-      );
+    const trimmedGuild = (guildName || '').trim();
+    if (!trimmedGuild) return [];
 
-      const members = targetGuild?.members || targetGuild?.characters || [];
-      return members.map(m => (typeof m === 'string' ? m : m.name)).filter(Boolean);
-    } catch (error) {
-      console.error(`[RUBINOT API ERROR] getGuildInformation (${guildName}):`, error.message);
-      return [];
+    // 1. Tentar via endpoints de API do Rubinot
+    const endpoints = [
+      `/api/guilds/search?name=${encodeURIComponent(trimmedGuild)}`,
+      `/api/guilds/${encodeURIComponent(trimmedGuild)}`,
+      `/api/guilds`
+    ];
+
+    for (const endpoint of endpoints) {
+      try {
+        const data = await this.requestApi(endpoint);
+        let rawMembers = [];
+
+        if (Array.isArray(data)) {
+          const found = data.find(g => g.name && g.name.toLowerCase() === trimmedGuild.toLowerCase());
+          if (found) rawMembers = found.members || found.characters || [];
+        } else if (data) {
+          if (data.guild && (data.guild.members || data.guild.characters)) {
+            rawMembers = data.guild.members || data.guild.characters;
+          } else if (data.members || data.characters) {
+            rawMembers = data.members || data.characters;
+          } else if (data.guilds && Array.isArray(data.guilds)) {
+            const found = data.guilds.find(g => g.name && g.name.toLowerCase() === trimmedGuild.toLowerCase());
+            if (found) rawMembers = found.members || found.characters || [];
+          }
+        }
+
+        if (rawMembers.length > 0) {
+          const parsed = rawMembers
+            .map(m => (typeof m === 'string' ? m : (m.name || m.characterName)))
+            .filter(Boolean);
+          if (parsed.length > 0) {
+            console.log(`[RUBINOT API] Guild '${trimmedGuild}' encontrada via API: ${parsed.length} membros.`);
+            return parsed;
+          }
+        }
+      } catch (e) {
+        // Continua para o proximo endpoint ou fallback DOM
+      }
     }
+
+    // 2. Fallback: Raspagem via Puppeteer na página renderizada da guild (/guilds/<nome>)
+    return withPageLock(async () => {
+      try {
+        const page = await getStealthPage();
+        const guildUrl = `${RUBINOT_BASE_URL}/guilds/${encodeURIComponent(trimmedGuild)}`;
+
+        await page.goto(guildUrl, { waitUntil: 'networkidle0', timeout: 30000 });
+
+        const members = await page.evaluate(() => {
+          const memberSet = new Set();
+
+          // Procura links para /characters/<name>
+          const charLinks = Array.from(document.querySelectorAll('a[href*="/characters/"]'));
+          for (const a of charLinks) {
+            const name = a.innerText?.trim();
+            if (name && name.length >= 2 && !name.toLowerCase().includes('search')) {
+              memberSet.add(name);
+            }
+          }
+
+          // Se não houver links explicitos, varre tabelas da guilda
+          if (memberSet.size === 0) {
+            const rows = Array.from(document.querySelectorAll('table tbody tr, tr'));
+            for (const row of rows) {
+              const cells = Array.from(row.querySelectorAll('td'));
+              if (cells.length >= 2) {
+                for (const cell of cells) {
+                  const text = cell.innerText?.trim();
+                  const aLink = cell.querySelector('a');
+                  const charName = aLink ? aLink.innerText?.trim() : text;
+                  if (
+                    charName &&
+                    charName.length >= 3 &&
+                    !/^\d+$/.test(charName) &&
+                    !['rank', 'name', 'level', 'vocation', 'status', 'joined', 'nick', 'title'].includes(charName.toLowerCase())
+                  ) {
+                    memberSet.add(charName);
+                    break;
+                  }
+                }
+              }
+            }
+          }
+
+          return Array.from(memberSet);
+        });
+
+        console.log(`[RUBINOT API] Guild '${trimmedGuild}' raspada via DOM: ${members.length} membros.`);
+        return members;
+
+      } catch (error) {
+        console.error(`[RUBINOT API ERROR] getGuildInformation (${trimmedGuild}):`, error.message);
+        return [];
+      }
+    });
   }
 
   async getWorldOverview() {
