@@ -411,7 +411,9 @@ export const startTasks = (teamspeak) => {
   // Coleta inicial dos dados de EXP ao ligar o bot
   collectExpSnapshots();
 
-  const fastTask = cron.schedule('0-59/5 * * * * *', async () => {
+  // TAREFA RÁPIDA (PRIORIDADE MÁXIMA): A cada 10 segundos
+  // Processa mortes, up levels, online de Friends e Enemys e pokes instantâneos
+  const fastTask = cron.schedule('*/10 * * * * *', async () => {
     if (isFastTaskRunning) return;
     isFastTaskRunning = true;
 
@@ -485,7 +487,9 @@ export const startTasks = (teamspeak) => {
 
   }, { scheduled: false });
 
-  const neutralTask = cron.schedule('0 * * * * *', async () => {
+  // TAREFA LENTA (BAIXA PRIORIDADE): A cada 10 minutos
+  // Atualiza as páginas e canais de Neutros ("inglês ver") sem travar o TS3
+  const neutralTask = cron.schedule('0 */10 * * * *', async () => {
     if (isSlowTaskRunning) return;
     isSlowTaskRunning = true;
     try {
@@ -532,7 +536,6 @@ export const startTasks = (teamspeak) => {
           await upsertNeutralPageChannel(teamspeak, i, rangeLabel, description);
         }
         await deleteUnusedNeutralPageChannels(teamspeak, neutralPages.map((_, index) => index));
-        await syncRegistrationGroups(teamspeak);
       }
       await updateMeta();
     } catch (error) {
@@ -545,7 +548,7 @@ export const startTasks = (teamspeak) => {
   fastTask.start();
   neutralTask.start();
 
-  // Cron de sincronização de Guildas
+  // Cron de sincronização de Guildas (a cada 1 hora)
   cron.schedule('0 * * * *', async () => {
     if (!teamspeak) return;
     console.log('[CRON] Buscando guilds para sincronização Rubinot...');
