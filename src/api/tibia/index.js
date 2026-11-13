@@ -230,35 +230,37 @@ export default class TibiaAPI {
   }
 
   /* -------------------------------------
-     INFORMAÇÕES DE GUILD (API + DOM SCRAPING)
+     INFORMAÇÕES DE GUILD (API + DOM SCRAPING MULTI-ROTA)
      ------------------------------------- */
   async getGuildInformation(guildName) {
     const trimmedGuild = (guildName || '').trim();
     if (!trimmedGuild) return [];
 
+    console.log(`[RUBINOT API] Buscando informações da guilda: '${trimmedGuild}'...`);
+
     // 1. Tentar via endpoints de API do Rubinot
-    const endpoints = [
-      `/api/guilds/search?name=${encodeURIComponent(trimmedGuild)}`,
-      `/api/guilds/${encodeURIComponent(trimmedGuild)}`,
-      `/api/guilds`
-    ];
+    try {
+      const allGuildsData = await this.requestApi('/api/guilds');
+      const guildsList = Array.isArray(allGuildsData)
+        ? allGuildsData
+        : (allGuildsData.guilds || []);
 
-    for (const endpoint of endpoints) {
-      try {
-        const data = await this.requestApi(endpoint);
-        let rawMembers = [];
+      const foundGuild = guildsList.find(
+        g => g.name && g.name.toLowerCase() === trimmedGuild.toLowerCase()
+      );
 
-        if (Array.isArray(data)) {
-          const found = data.find(g => g.name && g.name.toLowerCase() === trimmedGuild.toLowerCase());
-          if (found) rawMembers = found.members || found.characters || [];
-        } else if (data) {
-          if (data.guild && (data.guild.members || data.guild.characters)) {
-            rawMembers = data.guild.members || data.guild.characters;
-          } else if (data.members || data.characters) {
-            rawMembers = data.members || data.characters;
-          } else if (data.guilds && Array.isArray(data.guilds)) {
-            const found = data.guilds.find(g => g.name && g.name.toLowerCase() === trimmedGuild.toLowerCase());
-            if (found) rawMembers = found.members || found.characters || [];
+      if (foundGuild) {
+        // Se a guild tem membros inline
+        let rawMembers = foundGuild.members || foundGuild.characters || [];
+        
+        // Se a lista de membros veio vazia mas a guilda tem ID ou Slug, busca os detalhes
+        if (rawMembers.length === 0 && (foundGuild.id || foundGuild.slug)) {
+          const guildIdOrSlug = foundGuild.id || foundGuild.slug;
+          try {
+            const detailData = await this.requestApi(`/api/guilds/${guildIdOrSlug}`);
+            rawMembers = detailData.members || detailData.characters || detailData.guild?.members || [];
+          } catch (e) {
+            // Segue para fallback
           }
         }
 
@@ -267,64 +269,89 @@ export default class TibiaAPI {
             .map(m => (typeof m === 'string' ? m : (m.name || m.characterName)))
             .filter(Boolean);
           if (parsed.length > 0) {
-            console.log(`[RUBINOT API] Guild '${trimmedGuild}' encontrada via API: ${parsed.length} membros.`);
+            console.log(`[RUBINOT API] Guild '${trimmedGuild}' encontrada via API Rubinot: ${parsed.length} membros.`);
             return parsed;
           }
         }
-      } catch (e) {
-        // Continua para o proximo endpoint ou fallback DOM
       }
+    } catch (e) {
+      // Ignora e vai para o fallback de navegacao DOM
     }
 
-    // 2. Fallback: Raspagem via Puppeteer na página renderizada da guild (/guilds/<nome>)
+    // 2. Fallback: Navegação e Raspagem DOM via Puppeteer
     return withPageLock(async () => {
       try {
         const page = await getStealthPage();
-        const guildUrl = `${RUBINOT_BASE_URL}/guilds/${encodeURIComponent(trimmedGuild)}`;
+        
+        // Tenta diferentes formatos de URL de Guilda comuns em AACs
+        const possibleUrls = [
+          `${RUBINOT_BASE_URL}/guilds/${encodeURIComponent(trimmedGuild)}`,
+          `${RUBINOT_BASE_URL}/guild/${encodeURIComponent(trimmedGuild)}`,
+          `${RUBINOT_BASE_URL}/community/guilds/${encodeURIComponent(trimmedGuild)}`
+        ];
 
-        await page.goto(guildUrl, { waitUntil: 'networkidle0', timeout: 30000 });
+        let scrapedMembers = [];
 
-        const members = await page.evaluate(() => {
-          const memberSet = new Set();
+        for (const targetUrl of possibleUrls) {
+          try {
+            await page.goto(targetUrl, { waitUntil: 'networkidle0', timeout: 20000 });
 
-          // Procura links para /characters/<name>
-          const charLinks = Array.from(document.querySelectorAll('a[href*="/characters/"]'));
-          for (const a of charLinks) {
-            const name = a.innerText?.trim();
-            if (name && name.length >= 2 && !name.toLowerCase().includes('search')) {
-              memberSet.add(name);
-            }
-          }
+            scrapedMembers = await page.evaluate(() => {
+              const memberSet = new Set();
 
-          // Se não houver links explicitos, varre tabelas da guilda
-          if (memberSet.size === 0) {
-            const rows = Array.from(document.querySelectorAll('table tbody tr, tr'));
-            for (const row of rows) {
-              const cells = Array.from(row.querySelectorAll('td'));
-              if (cells.length >= 2) {
-                for (const cell of cells) {
-                  const text = cell.innerText?.trim();
-                  const aLink = cell.querySelector('a');
-                  const charName = aLink ? aLink.innerText?.trim() : text;
-                  if (
-                    charName &&
-                    charName.length >= 3 &&
-                    !/^\d+$/.test(charName) &&
-                    !['rank', 'name', 'level', 'vocation', 'status', 'joined', 'nick', 'title'].includes(charName.toLowerCase())
-                  ) {
-                    memberSet.add(charName);
-                    break;
+              // Busca links para personagens (suporta /character/, /characters/, etc.)
+              const charLinks = Array.from(document.querySelectorAll('a[href*="character"]'));
+              for (const a of charLinks) {
+                const href = a.getAttribute('href') || '';
+                const name = a.innerText?.trim();
+                if (
+                  name &&
+                  name.length >= 2 &&
+                  !name.toLowerCase().includes('search') &&
+                  !href.toLowerCase().includes('search')
+                ) {
+                  memberSet.add(name);
+                }
+              }
+
+              // Se não encontrou por links, busca nas tabelas da página
+              if (memberSet.size === 0) {
+                const rows = Array.from(document.querySelectorAll('table tbody tr, tr'));
+                for (const row of rows) {
+                  const cells = Array.from(row.querySelectorAll('td'));
+                  if (cells.length >= 2) {
+                    for (const cell of cells) {
+                      const text = cell.innerText?.trim();
+                      const aLink = cell.querySelector('a');
+                      const charName = aLink ? aLink.innerText?.trim() : text;
+                      const ignoredWords = ['rank', 'name', 'level', 'vocation', 'status', 'joined', 'nick', 'title', 'leader', 'vice', 'member'];
+                      if (
+                        charName &&
+                        charName.length >= 3 &&
+                        !/^\d+$/.test(charName) &&
+                        !ignoredWords.includes(charName.toLowerCase())
+                      ) {
+                        memberSet.add(charName);
+                        break;
+                      }
+                    }
                   }
                 }
               }
+
+              return Array.from(memberSet);
+            });
+
+            if (scrapedMembers.length > 0) {
+              console.log(`[RUBINOT API] Guild '${trimmedGuild}' raspada via DOM em (${targetUrl}): ${scrapedMembers.length} membros.`);
+              break;
             }
+          } catch (urlErr) {
+            // Tenta a proxima URL
           }
+        }
 
-          return Array.from(memberSet);
-        });
-
-        console.log(`[RUBINOT API] Guild '${trimmedGuild}' raspada via DOM: ${members.length} membros.`);
-        return members;
+        return scrapedMembers;
 
       } catch (error) {
         console.error(`[RUBINOT API ERROR] getGuildInformation (${trimmedGuild}):`, error.message);
