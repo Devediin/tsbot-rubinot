@@ -1,8 +1,5 @@
 import { getChannelId } from '../utils/ts3-resolver';
 
-// ═══════════════════════════════════════════════════════════════
-// NOMES EXCLUSIVOS DO RUBINOT — NUNCA EDITAR OS CANAIS DO GLOBAL
-// ═══════════════════════════════════════════════════════════════
 const NEUTRAL_PARENT_NAME = '[cspacer]Rubinot Neutrals';
 const FRIEND_CHANNEL_NAME = '[cspacer]Rubinot Friends';
 const ENEMY_CHANNEL_NAME  = '[cspacer]Rubinot Enemys';
@@ -43,20 +40,15 @@ const findRubinotChannelByName = async (teamspeak, targetName) => {
   const channels = await teamspeak.channelList();
   return channels.find(({ propcache = {} }) => {
     const name = String(propcache.channel_name || '');
-    // Busca exata ou com sufixo de contagem (X/Y)
     return name === targetName || name.startsWith(`${targetName} (`);
   }) || null;
 };
 
-/**
- * Atualiza canal Rubinot Friends, Rubinot Enemys ou Rubinot Neutrals (pai).
- */
 export const updateChannel = async (teamspeak, type, onlineData = {}, channelListsName = []) => {
   try {
     const baseName = getChannelNameByType(type);
     if (!baseName) return false;
 
-    // Tenta resolver pelo cache primeiro
     let cid = getChannelId(baseName);
     let channelFromTs = null;
 
@@ -64,7 +56,6 @@ export const updateChannel = async (teamspeak, type, onlineData = {}, channelLis
       channelFromTs = await teamspeak.getChannelByID(cid);
     }
 
-    // Fallback: busca pelo nome exato no TS3
     if (!channelFromTs) {
       const found = await findRubinotChannelByName(teamspeak, baseName);
       if (found) {
@@ -102,9 +93,6 @@ export const updateChannel = async (teamspeak, type, onlineData = {}, channelLis
   }
 };
 
-/**
- * Cria/atualiza um Rubinot Neutrals Page como filho do canal Rubinot Neutrals.
- */
 export const upsertNeutralPageChannel = async (
   teamspeak,
   pageIndex = 0,
@@ -114,7 +102,6 @@ export const upsertNeutralPageChannel = async (
   const baseName = `${NEUTRAL_PAGE_PREFIX}${pageIndex + 1}`;
   const finalDescription = `[b]Faixa: ${rangeLabel}[/b]\n\n${description}`;
 
-  // Resolve o canal pai Rubinot Neutrals
   let neutralParentCid = getChannelId(NEUTRAL_PARENT_NAME);
 
   if (!neutralParentCid) {
@@ -129,7 +116,6 @@ export const upsertNeutralPageChannel = async (
     return false;
   }
 
-  // Verifica se a página já existe
   let existing = await findRubinotChannelByName(teamspeak, baseName);
 
   if (existing) {
@@ -149,7 +135,6 @@ export const upsertNeutralPageChannel = async (
     return true;
   }
 
-  // Cria nova página
   try {
     const created = await teamspeak.channelCreate(baseName, {
       channel_description: finalDescription,
@@ -169,28 +154,24 @@ export const upsertNeutralPageChannel = async (
   return true;
 };
 
-/**
- * Apaga páginas Rubinot Neutrals Page que não estão mais sendo usadas.
- * Só toca em canais com prefixo "Rubinot Neutrals Page".
- */
 export const deleteUnusedNeutralPageChannels = async (teamspeak, validPageIndexes = []) => {
   try {
     const channels = await teamspeak.channelList();
 
-    // Filtra SOMENTE páginas do Rubinot
     const neutralPages = channels.filter(({ propcache = {} }) => {
       const name = String(propcache.channel_name || '');
-      return name.startsWith(NEUTRAL_PAGE_PREFIX);
+      return name.includes('Rubinot Neutrals Page ');
     });
 
     for (const ch of neutralPages) {
       const name = String(ch.propcache.channel_name || '');
-      const match = name.match(/Rubinot Neutrals Page (\d+)/);
+      const match = name.match(/Rubinot Neutrals Page (\d+)/i);
       if (!match) continue;
 
       const pageNumber = Number(match[1]);
       const pageIndex = pageNumber - 1;
 
+      // Se o índice da página não estiver na lista de páginas ativas, apaga o canal
       if (validPageIndexes.includes(pageIndex)) continue;
 
       try {
@@ -198,7 +179,7 @@ export const deleteUnusedNeutralPageChannels = async (teamspeak, validPageIndexe
         const tsChannel = await teamspeak.getChannelByID(cid);
         if (tsChannel) {
           await tsChannel.del(true);
-          console.log(`[CHANNELS RUBINOT] Página neutra removida: ${name} (cid=${cid})`);
+          console.log(`[CHANNELS RUBINOT] Página neutra não utilizada removida: ${name} (cid=${cid})`);
         }
       } catch (e) {
         console.error(`[CHANNELS RUBINOT] Erro removendo neutral page ${name}:`, e.message || e);
@@ -211,9 +192,6 @@ export const deleteUnusedNeutralPageChannels = async (teamspeak, validPageIndexe
   return true;
 };
 
-/**
- * Mantida por compatibilidade com create-channels / setup.
- */
 export const createChannel = async (teamspeak, { name, type, description }, data = {}) => {
   try {
     const channel = await teamspeak.channelCreate(name, {
