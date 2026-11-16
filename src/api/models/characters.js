@@ -46,7 +46,6 @@ export const addCharactersByGuildName = async (guildName, type) => (
     try {
       const members = await tibiaAPI.getGuildInformation(guildName);
 
-      // FIX: members agora é uma lista de strings, não objetos.
       const characters = members.map((name) => ({
         characterName: name,
         type,
@@ -69,15 +68,53 @@ export const addCharactersByGuildName = async (guildName, type) => (
   })
 );
 
+export const removeCharactersByGuildName = async (guildName, type) => {
+  try {
+    const trimmedGuild = (guildName || '').trim();
+    if (!trimmedGuild) return { removed: 0, guildName: '' };
+
+    const escapeRegex = (str) => str.replace(/[-[\]{}()*+?%\\^$|#\s]/g, '\\$&');
+
+    // 1. Remove registros diretamente marcados com essa guildName no banco
+    const guildRegex = new RegExp(`^${escapeRegex(trimmedGuild)}$`, 'i');
+    const deleteByGuildResult = await Characters.deleteMany({
+      type,
+      guildName: { $regex: guildRegex }
+    });
+
+    let removedCount = deleteByGuildResult.deletedCount || 0;
+
+    // 2. Busca a lista de membros no Rubinot e apaga individualmente qualquer integrante
+    try {
+      const members = await tibiaAPI.getGuildInformation(trimmedGuild);
+      if (members && members.length > 0) {
+        for (const name of members) {
+          const res = await Characters.deleteMany({
+            type,
+            characterName: { $regex: new RegExp(`^${escapeRegex(String(name))}$`, 'i') }
+          });
+          removedCount += (res.deletedCount || 0);
+        }
+      }
+    } catch (e) {
+      console.error(`[CHARACTERS] Erro buscando membros para remoção da guild '${trimmedGuild}':`, e.message);
+    }
+
+    return {
+      removed: removedCount,
+      guildName: trimmedGuild,
+    };
+  } catch (error) {
+    throw error;
+  }
+};
+
 export const syncCharactersByGuildName = async (guildName, type) => {
   try {
     const members = await tibiaAPI.getGuildInformation(guildName);
-    
-    // FIX: members já é uma lista de strings
     const currentMemberNames = new Set(members);
 
     const dbCharacters = await Characters.find({ type, guildName });
-    const dbNames = new Set(dbCharacters.map(({ characterName }) => characterName));
 
     let removed = 0;
     for (const doc of dbCharacters) {
@@ -91,9 +128,9 @@ export const syncCharactersByGuildName = async (guildName, type) => {
       }
     }
 
+    const dbNames = new Set(dbCharacters.map(({ characterName }) => characterName));
     let added = 0;
     for (const name of members) {
-      // FIX: Comparação direta com a string 'name'
       if (!dbNames.has(name)) {
         const newChar = new Characters({
           characterName: name,
