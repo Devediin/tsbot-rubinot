@@ -11,7 +11,6 @@ const RECENT_DEATH_WINDOW_MINUTES = 30;
 let browserInstance = null;
 let activePage = null;
 
-// Fila Mutex para garantir que apenas uma requisição acesse a página por vez
 let pageLock = Promise.resolve();
 
 function withPageLock(fn) {
@@ -86,13 +85,13 @@ export default class TibiaAPI {
   }
 
   /* -------------------------------------
-     PLAYERS ONLINE (EXCLUSIVO DO SEU MUNDO)
+     PLAYERS ONLINE (ULTRA-RÁPIDO)
      ------------------------------------- */
   async getWorldOnline() {
     return withPageLock(async () => {
       const now = Date.now();
 
-      if (onlineCache.players.length > 0 && (now - onlineCache.timestamp) < 30000) {
+      if (onlineCache.players.length > 0 && (now - onlineCache.timestamp) < 15000) {
         return onlineCache.players;
       }
 
@@ -100,7 +99,8 @@ export default class TibiaAPI {
         const page = await getStealthPage();
         const worldUrl = `${RUBINOT_BASE_URL}/worlds/${encodeURIComponent(this.worldName)}`;
 
-        await page.goto(worldUrl, { waitUntil: 'networkidle0', timeout: 30000 });
+        await page.goto(worldUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+        await page.waitForSelector('table', { timeout: 5000 }).catch(() => {});
 
         const players = await page.evaluate((targetWorld) => {
           const rows = Array.from(document.querySelectorAll('table tbody tr, tr'));
@@ -134,7 +134,6 @@ export default class TibiaAPI {
             timestamp: now,
             players
           };
-          console.log(`[RUBINOT API] ${players.length} jogadores online capturados em ${this.worldName}`);
           reportSuccess();
         }
 
@@ -230,15 +229,12 @@ export default class TibiaAPI {
   }
 
   /* -------------------------------------
-     INFORMAÇÕES DE GUILD (API + DOM SCRAPING MULTI-ROTA)
+     INFORMAÇÕES DE GUILD (API + DOM SCRAPING)
      ------------------------------------- */
   async getGuildInformation(guildName) {
     const trimmedGuild = (guildName || '').trim();
     if (!trimmedGuild) return [];
 
-    console.log(`[RUBINOT API] Buscando informações da guilda: '${trimmedGuild}'...`);
-
-    // 1. Tentar via endpoints de API do Rubinot
     try {
       const allGuildsData = await this.requestApi('/api/guilds');
       const guildsList = Array.isArray(allGuildsData)
@@ -250,57 +246,44 @@ export default class TibiaAPI {
       );
 
       if (foundGuild) {
-        // Se a guild tem membros inline
         let rawMembers = foundGuild.members || foundGuild.characters || [];
         
-        // Se a lista de membros veio vazia mas a guilda tem ID ou Slug, busca os detalhes
         if (rawMembers.length === 0 && (foundGuild.id || foundGuild.slug)) {
           const guildIdOrSlug = foundGuild.id || foundGuild.slug;
           try {
             const detailData = await this.requestApi(`/api/guilds/${guildIdOrSlug}`);
             rawMembers = detailData.members || detailData.characters || detailData.guild?.members || [];
-          } catch (e) {
-            // Segue para fallback
-          }
+          } catch (e) {}
         }
 
         if (rawMembers.length > 0) {
           const parsed = rawMembers
             .map(m => (typeof m === 'string' ? m : (m.name || m.characterName)))
             .filter(Boolean);
-          if (parsed.length > 0) {
-            console.log(`[RUBINOT API] Guild '${trimmedGuild}' encontrada via API Rubinot: ${parsed.length} membros.`);
-            return parsed;
-          }
+          if (parsed.length > 0) return parsed;
         }
       }
-    } catch (e) {
-      // Ignora e vai para o fallback de navegacao DOM
-    }
+    } catch (e) {}
 
-    // 2. Fallback: Navegação e Raspagem DOM via Puppeteer
     return withPageLock(async () => {
       try {
         const page = await getStealthPage();
-        
-        // Tenta diferentes formatos de URL de Guilda comuns em AACs
         const possibleUrls = [
           `${RUBINOT_BASE_URL}/guilds/${encodeURIComponent(trimmedGuild)}`,
-          `${RUBINOT_BASE_URL}/guild/${encodeURIComponent(trimmedGuild)}`,
-          `${RUBINOT_BASE_URL}/community/guilds/${encodeURIComponent(trimmedGuild)}`
+          `${RUBINOT_BASE_URL}/guild/${encodeURIComponent(trimmedGuild)}`
         ];
 
         let scrapedMembers = [];
 
         for (const targetUrl of possibleUrls) {
           try {
-            await page.goto(targetUrl, { waitUntil: 'networkidle0', timeout: 20000 });
+            await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+            await page.waitForSelector('table, a[href*="character"]', { timeout: 5000 }).catch(() => {});
 
             scrapedMembers = await page.evaluate(() => {
               const memberSet = new Set();
-
-              // Busca links para personagens (suporta /character/, /characters/, etc.)
               const charLinks = Array.from(document.querySelectorAll('a[href*="character"]'));
+
               for (const a of charLinks) {
                 const href = a.getAttribute('href') || '';
                 const name = a.innerText?.trim();
@@ -314,7 +297,6 @@ export default class TibiaAPI {
                 }
               }
 
-              // Se não encontrou por links, busca nas tabelas da página
               if (memberSet.size === 0) {
                 const rows = Array.from(document.querySelectorAll('table tbody tr, tr'));
                 for (const row of rows) {
@@ -342,13 +324,8 @@ export default class TibiaAPI {
               return Array.from(memberSet);
             });
 
-            if (scrapedMembers.length > 0) {
-              console.log(`[RUBINOT API] Guild '${trimmedGuild}' raspada via DOM em (${targetUrl}): ${scrapedMembers.length} membros.`);
-              break;
-            }
-          } catch (urlErr) {
-            // Tenta a proxima URL
-          }
+            if (scrapedMembers.length > 0) break;
+          } catch (urlErr) {}
         }
 
         return scrapedMembers;
