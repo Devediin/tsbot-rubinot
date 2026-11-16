@@ -1,7 +1,12 @@
 import { promoteUser } from '../scripts/server-groups';
 import { massKick, massMove, sendMassPoke } from '../scripts/client';
-import { insertCharacter, removeCharacter, addCharactersByGuildName, syncCharactersByGuildName } from '../api/models/characters';
-import { parseLootSession } from '../utils/lootSplit.js';
+import {
+  insertCharacter,
+  removeCharacter,
+  addCharactersByGuildName,
+  removeCharactersByGuildName,
+  syncCharactersByGuildName,
+} from '../api/models/characters';
 
 export const ADMIN_GROUP_NAME = 'Bot Admin';
 export const MODERATOR_GROUP_NAME = 'Bot Moderator';
@@ -37,22 +42,13 @@ export const INITIAL_CHANNELS = [{
   name: '[*cspacer]▂▂▂▂▂▂',
 },{
   type: 'enemy',
-  name: '[cspacer]Enemys (0/0)',
-}, {
-  type: 'makersEnemy',
-  name: '[cspacer]Enemy makers (0/0)',
+  name: '[cspacer]Rubinot Enemys (0/0)',
 }, {
   type: 'friend',
-  name: '[cspacer]Friends (0/0)',
+  name: '[cspacer]Rubinot Friends (0/0)',
 }, {
   type: 'neutral',
-  name: '[cspacer]Neutrals (0/0)',
-}, {
-  type: 'makersFriend',
-  name: '[cspacer]Friend makers (0/0)',
-}, {
-  type: 'possibleEnemys',
-  name: '[cspacer]Possible Enemys (0/0)',
+  name: '[cspacer]Rubinot Neutrals (0/0)',
 }, {
   type: 'spacer',
   name: '[*cspacer]▂▂▂▂',
@@ -212,6 +208,37 @@ export const COMMANDS_MAP = {
     howToUse: '!addEnemysByGuild ${guild} - adiciona todos os membros da guild como inimigos',
   },
 
+  '!removeEnemysByGuild': {
+    groups: [ADMIN_GROUP_NAME],
+    exec: async (_, msgAsList) => {
+      try {
+        msgAsList.shift();
+        const guildName = msgAsList.join(' ');
+
+        if (!guildName) {
+          return {
+            ok: false,
+            message: '❌ Você precisa informar o nome da guild.',
+          };
+        }
+
+        const result = await removeCharactersByGuildName(guildName, 'enemy');
+
+        return {
+          ok: true,
+          message: `✅ Guild de enemys removida: ${guildName}. Removidos: ${result.removed} personagem(ns).`,
+        };
+      } catch (error) {
+        console.error(error);
+        return {
+          ok: false,
+          message: '❌ Erro ao remover a guild de enemys.',
+        };
+      }
+    },
+    howToUse: '!removeEnemysByGuild ${guild} - remove todos os membros da guild da lista de enemys',
+  },
+
   '!removeEnemy': {
     groups: [ADMIN_GROUP_NAME],
     exec: async (teamspeak, msgAsList) => {
@@ -317,6 +344,37 @@ export const COMMANDS_MAP = {
       }
     },
     howToUse: '!addFriendsByGuild ${guild} - adiciona todos os membros da guild como friends',
+  },
+
+  '!removeFriendsByGuild': {
+    groups: [ADMIN_GROUP_NAME],
+    exec: async (_, msgAsList) => {
+      try {
+        msgAsList.shift();
+        const guildName = msgAsList.join(' ');
+
+        if (!guildName) {
+          return {
+            ok: false,
+            message: '❌ Você precisa informar o nome da guild.',
+          };
+        }
+
+        const result = await removeCharactersByGuildName(guildName, 'friend');
+
+        return {
+          ok: true,
+          message: `✅ Guild de friends removida: ${guildName}. Removidos: ${result.removed} personagem(ns).`,
+        };
+      } catch (error) {
+        console.error(error);
+        return {
+          ok: false,
+          message: '❌ Erro ao remover a guild de friends.',
+        };
+      }
+    },
+    howToUse: '!removeFriendsByGuild ${guild} - remove todos os membros da guild da lista de friends',
   },
 
   '!syncGuildFriends': {
@@ -457,120 +515,6 @@ export const COMMANDS_MAP = {
     howToUse: '!removeNeutral ${enemyName}',
   },
 
-  '!addMakersEnemy': {
-    groups: [ADMIN_GROUP_NAME],
-    exec: async (teamspeak, msgAsList) => {
-      try {
-        msgAsList.shift();
-        const characterName = msgAsList.join(' ');
-
-        await insertCharacter({ characterName, type: 'makersEnemy' }, teamspeak);
-
-        return {
-          ok: true,
-        };
-      } catch (error) {
-        console.error(error);
-      }
-    },
-    howToUse: '!addMakersEnemy ${enemyName}',
-  },
-
-  '!removeMakersEnemy': {
-    groups: [ADMIN_GROUP_NAME],
-    exec: async (teamspeak, msgAsList) => {
-      try {
-        msgAsList.shift();
-        const characterName = msgAsList.join(' ');
-
-        await removeCharacter({ characterName, type: 'makersEnemy' });
-
-        return {
-          ok: true,
-        };
-      } catch (error) {
-        console.error(error);
-      }
-    },
-    howToUse: '!removeMakersEnemy ${enemyName}',
-  },
-
-  '!addMakersFriend': {
-    groups: [ADMIN_GROUP_NAME],
-    exec: async (teamspeak, msgAsList) => {
-      try {
-        msgAsList.shift();
-        const characterName = msgAsList.join(' ');
-
-        await insertCharacter({ characterName, type: 'makersFriend' }, teamspeak);
-
-        return {
-          ok: true,
-        };
-      } catch (error) {
-        console.error(error);
-      }
-    },
-    howToUse: '!addMakersFriend ${enemyName}',
-  },
-
-  '!removeMakersFriend': {
-    groups: [ADMIN_GROUP_NAME],
-    exec: async (teamspeak, msgAsList) => {
-      try {
-        msgAsList.shift();
-        const characterName = msgAsList.join(' ');
-
-        await removeCharacter({ characterName, type: 'makersFriend' });
-
-        return {
-          ok: true,
-        };
-      } catch (error) {
-        console.error(error);
-      }
-    },
-    howToUse: '!removeMakersFriend ${enemyName}',
-  },
-
-  '!addPossibleEnemys': {
-    groups: [ADMIN_GROUP_NAME],
-    exec: async (teamspeak, msgAsList) => {
-      try {
-        msgAsList.shift();
-        const characterName = msgAsList.join(' ');
-
-        await insertCharacter({ characterName, type: 'possibleEnemys' }, teamspeak);
-
-        return {
-          ok: true,
-        };
-      } catch (error) {
-        console.error(error);
-      }
-    },
-    howToUse: '!addPossibleEnemys ${enemyName}',
-  },
-
-  '!removePossibleEnemys': {
-    groups: [ADMIN_GROUP_NAME],
-    exec: async (teamspeak, msgAsList) => {
-      try {
-        msgAsList.shift();
-        const characterName = msgAsList.join(' ');
-
-        await removeCharacter({ characterName, type: 'possibleEnemys' });
-
-        return {
-          ok: true,
-        };
-      } catch (error) {
-        console.error(error);
-      }
-    },
-    howToUse: '!removePossibleEnemys ${enemyName}',
-  },
-
   '!addNewAdmin': {
     groups: [ADMIN_GROUP_NAME],
     exec: async (teamspeak, msgAsList) => {
@@ -627,35 +571,7 @@ export const COMMANDS_MAP = {
     },
     howToUse: '!addNewModerator ${username}',
   },
-  '!dailyinfo': {
-    groups: [ADMIN_GROUP_NAME],
-    exec: async (teamspeak, msgAsList) => {
-      try {
-        const { updateDailyInfoChannel, parseWorldBoard } = require('../api/crone/daily-info');
 
-        msgAsList.shift();
-        const boardText = msgAsList.join(' ');
-
-        if (boardText) {
-          parseWorldBoard(boardText);
-        }
-
-        await updateDailyInfoChannel(teamspeak);
-
-        return {
-          ok: true,
-          message: '✅ Daily Info atualizado com sucesso.',
-        };
-      } catch (error) {
-        console.error(error);
-        return {
-          ok: false,
-          message: '❌ Erro ao atualizar Daily Info.',
-        };
-      }
-    },
-    howToUse: '!dailyinfo <texto do world board>',
-  },
   '!removeModerator': {
     groups: [ADMIN_GROUP_NAME],
     exec: async (teamspeak, msgAsList) => {
