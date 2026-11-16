@@ -1,6 +1,5 @@
 import { getChannelId } from '../../utils/ts3-resolver';
 
-// NOMES DE CANAIS DEDICADOS AO RUBINOT (ISOLADOS DO GLOBAL)
 const NEUTRAL_PARENT_NAME = '[cspacer]Rubinot Neutrals';
 const FRIEND_CHANNEL_NAME = '[cspacer]Rubinot Friends';
 const ENEMY_CHANNEL_NAME = '[cspacer]Rubinot Enemys';
@@ -109,12 +108,10 @@ export const upsertNeutralPageChannel = async (
 
   if (existing) {
     const existingCid = Number(existing.propcache.cid);
-    const channelFromTs = await teamspeak.getChannelByID(existingCid);
-
     try {
-      await channelFromTs.edit({
+      await teamspeak.channelEdit(String(existingCid), {
         channel_description: finalDescription,
-        cpid: neutralParentCid,
+        cpid: String(neutralParentCid),
       });
     } catch (e) {
       console.error(`[CHANNELS RUBINOT] Erro editando neutral page cid=${existingCid}:`, e.message || e);
@@ -128,7 +125,7 @@ export const upsertNeutralPageChannel = async (
     const created = await teamspeak.channelCreate(baseName, {
       channel_description: finalDescription,
       channel_flag_permanent: 1,
-      cpid: neutralParentCid,
+      cpid: String(neutralParentCid),
     });
 
     const createdCid = Number(created.cid || (created.propcache && created.propcache.cid));
@@ -163,12 +160,9 @@ export const deleteUnusedNeutralPageChannels = async (teamspeak, validPageIndexe
       if (validPageIndexes.includes(pageIndex)) continue;
 
       try {
-        const cid = Number(ch.propcache.cid);
-        const tsChannel = await teamspeak.getChannelByID(cid);
-        if (tsChannel) {
-          await tsChannel.del(true);
-          console.log(`[CHANNELS RUBINOT] Página neutra removida: ${name} (cid=${cid})`);
-        }
+        const cid = String(ch.propcache.cid || ch.cid);
+        await teamspeak.channelDelete(cid, 1);
+        console.log(`[CHANNELS RUBINOT] Página neutra removida: ${name} (cid=${cid})`);
       } catch (e) {
         console.error(`[CHANNELS RUBINOT] Erro removendo neutral page ${name}:`, e.message || e);
       }
