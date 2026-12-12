@@ -1,4 +1,3 @@
-import axios from 'axios';
 import moment from 'moment';
 import { canDo } from '../utils/permissions';
 import { formatHelpMessage } from '../utils/help';
@@ -322,38 +321,6 @@ Log inválido ou incompleto.`
       } catch (error) {
         console.error('[HUNT ERROR]', error);
         return invoker.message('❌ Erro ao salvar a hunt.');
-      }
-    }
-
-    /* SPY */
-    if (command === '!spy') {
-      msgAsList.shift();
-      const name = msgAsList.join(' ').trim();
-      if (!name) {
-        return invoker.message('Use: !spy Nome');
-      }
-      try {
-        const response = await axios.get(
-          `https://api.tibiastalker.pl/api/tibia-stalker/v1/characters/${encodeURIComponent(name)}`
-        );
-        const data = response.data;
-        if (!data.possibleInvisibleCharacters || data.possibleInvisibleCharacters.length === 0) {
-          return invoker.message(`🔎 Nenhum secundário encontrado para ${name}.`);
-        }
-        const sorted = data.possibleInvisibleCharacters
-          .sort((a, b) => b.numberOfMatches - a.numberOfMatches)
-          .slice(0, 5);
-        return invoker.message(
-`🕵️ Possíveis personagens de [b]${name}[/b]:
-${sorted
-  .map(
-    (p, i) =>
-      `${i === 0 ? '👑' : '•'} ${p.otherCharacterName} — ${p.numberOfMatches} registros`
-  )
-  .join('\n')}`
-        );
-      } catch {
-        return invoker.message('❌ Erro ao consultar TibiaStalker.');
       }
     }
 

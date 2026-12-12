@@ -11,7 +11,6 @@ export const formatHelpMessage = (dbUserGroups = []) => {
 !loot <log> - Divide loot da hunt
 !hunt <nome> - Salva o último loot como hunt
 !lk <nome> - Lista os matadores da última morte
-!spy <nome> - Ver possíveis personagens secundários
 !char <nome> - Estatísticas do personagem
 !guild <nome> - Membros online da guild
 !checkprice <item> - Preço do item. Ex: !checkprice Gnome Helmet
@@ -35,7 +34,7 @@ Bazaar - Leilões do Infernum encerrando em breve
     const commandName = howToUse.split(' ')[0];
 
     // ignora comandos públicos que já mostramos acima
-    const publicCommands = ['!desc','!share','!loot','!hunt','!lk','!spy','!char','!guild','!checkprice','!foco'];
+    const publicCommands = ['!desc','!share','!loot','!hunt','!lk','!char','!guild','!checkprice','!foco'];
     if (publicCommands.includes(commandName)) return;
 
     let isVisible = false;

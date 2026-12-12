@@ -10,7 +10,11 @@
 // bloqueia /api/ pra crawlers), chamadas sequenciais reusando o
 // requestApi/pageLock que já existe. Primeira rodada ~15s depois
 // do boot (canais populados já nela; o baseline de alerta não
-// segura os canais). Estado (notícias vistas, bans/transfers já
+// segura os canais). Todo dia há uma rodada extra às 10:02
+// (America/Sao_Paulo), logo depois do server save das 10:00, com
+// retries curtos se a API ainda não tiver voltado — Daily Info e
+// Bazaar não esperam o próximo ciclo normal pra refletir o novo
+// dia. Estado (notícias vistas, bans/transfers já
 // avisados, versão do changelog) fica no Mongo, coleção
 // rubinot_extras_state, pra restart não re-avisar coisa antiga.
 // No primeiro boot só registra o estado atual, sem alerta
@@ -30,6 +34,11 @@ const tibiaAPI = new TibiaAPI({ worldName: WORLD });
 
 const CYCLE_MS = 600000; // 10 min
 const FIRST_RUN_DELAY_MS = 15000;
+const POST_SERVER_SAVE_HOUR = 10;
+const POST_SERVER_SAVE_MINUTE = 2;
+// Se a API ainda estiver fora às 10:02, tenta de novo às 10:04,
+// 10:07 e 10:12. Depois disso o ciclo normal de 10 min assume.
+const POST_SERVER_SAVE_RETRY_DELAYS_MS = [120000, 180000, 300000];
 const STATE_COLLECTION = 'rubinot_extras_state';
 const MAX_SEEN_KEYS = 300;
 const MAX_NEWS_ALERTS_PER_CYCLE = 3;
@@ -41,6 +50,18 @@ let cycleRunning = false;
 let bazaarCreateAttempted = false;
 let bazaarMissingLogged = false;
 let dailyInfoMissingLogged = false;
+let postServerSaveTimer = null;
+let postServerSaveAttempt = 0;
+let lastDailyInfoData = {
+  boosted: null,
+  worldStatus: null,
+  news: null,
+  changelog: null,
+};
+let lastDailyInfoDescription = null;
+let dailyInfoStaleLogged = false;
+let lastSuccessfulBazaarDescription = null;
+let bazaarErrorLogged = false;
 const lastDescriptionByCid = new Map();
 
 /* ---------------- helpers ---------------- */
@@ -91,9 +112,9 @@ const formatNumberBR = (value) => {
   return num.toLocaleString('pt-BR');
 };
 
-const formatTimeLeft = (endMoment) => {
+const formatTimeLeft = (endMoment, now = moment()) => {
   if (!endMoment) return '';
-  const diffMinutes = endMoment.diff(moment(), 'minutes');
+  const diffMinutes = endMoment.diff(now, 'minutes');
   if (diffMinutes < 0) return 'encerrado';
   if (diffMinutes < 60) return diffMinutes + 'm';
   const hours = Math.floor(diffMinutes / 60);
@@ -125,8 +146,8 @@ const getSaoPauloParts = (date) => {
   return values;
 };
 
-const saoPauloWallTimeToUtcMs = (year, month, day, hour) => {
-  const targetAsUtc = Date.UTC(year, month - 1, day, hour, 0, 0);
+const saoPauloWallTimeToUtcMs = (year, month, day, hour, minute = 0) => {
+  const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute, 0);
   let utcMs = targetAsUtc;
   for (let attempt = 0; attempt < 2; attempt++) {
     const parts = getSaoPauloParts(new Date(utcMs));
@@ -139,19 +160,43 @@ const saoPauloWallTimeToUtcMs = (year, month, day, hour) => {
   return utcMs;
 };
 
-const getNextServerSaveMoment = (now = moment()) => {
+const getNextDailyMoment = (hour, minute, now = moment()) => {
   const parts = getSaoPauloParts(now.toDate());
-  let candidateMs = saoPauloWallTimeToUtcMs(parts.year, parts.month, parts.day, 10);
+  let candidateMs = saoPauloWallTimeToUtcMs(parts.year, parts.month, parts.day, hour, minute);
   if (now.valueOf() >= candidateMs) {
     const tomorrow = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + 1));
     candidateMs = saoPauloWallTimeToUtcMs(
       tomorrow.getUTCFullYear(),
       tomorrow.getUTCMonth() + 1,
       tomorrow.getUTCDate(),
-      10
+      hour,
+      minute
     );
   }
   return moment(candidateMs);
+};
+
+const getNextServerSaveMoment = (now = moment()) => getNextDailyMoment(10, 0, now);
+
+const getNextPostServerSaveMoment = (now = moment()) => getNextDailyMoment(
+  POST_SERVER_SAVE_HOUR,
+  POST_SERVER_SAVE_MINUTE,
+  now
+);
+
+const getPostServerSaveRetryDelayMs = (attempt) => (
+  POST_SERVER_SAVE_RETRY_DELAYS_MS[attempt - 1] || null
+);
+
+const formatSaoPauloDateLabel = (now = moment()) => {
+  const label = new Intl.DateTimeFormat('pt-BR', {
+    timeZone: SERVER_SAVE_TIME_ZONE,
+    weekday: 'long',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).format(now.toDate());
+  return label.charAt(0).toUpperCase() + label.slice(1);
 };
 
 const formatServerSaveLabel = (serverSaveMoment) => new Intl.DateTimeFormat('pt-BR', {
@@ -290,27 +335,86 @@ const changelogVersions = (changelog) => {
   };
 };
 
-const buildDailyInfoDescription = ({ boosted, worldStatus, news, changelog }) => {
-  let description = `[b]📅 DAILY INFO — RUBINOT (${WORLD})[/b]\n`;
+const isUsableBoosted = (boosted) => Boolean(
+  boosted
+  && ((boosted.boss && boosted.boss.name) || (boosted.monster && boosted.monster.name))
+);
+
+const isUsableWorldStatus = (worldStatus) => Boolean(
+  worldStatus && Number.isFinite(Number(worldStatus.playersOnline))
+);
+
+const isUsableNews = (news) => Boolean(
+  news && (Array.isArray(news.tickers) || Array.isArray(news.articles))
+);
+
+const isUsableChangelog = (changelog) => {
+  const versions = changelogVersions(changelog);
+  return Boolean(versions.server || versions.client || versions.serverId || versions.clientId);
+};
+
+// Mescla a rodada atual com o último dado bom de cada fonte. Se um
+// endpoint falhar durante o SS, o canal não perde boosted/online/
+// notícia/versão que já estavam certos; quando a API volta, a
+// rodada pós-SS (ou o ciclo normal) troca tudo pelo dado novo.
+const mergeDailyInfoData = (rawData = {}) => {
+  const fresh = {
+    boosted: isUsableBoosted(rawData.boosted),
+    worldStatus: isUsableWorldStatus(rawData.worldStatus),
+    news: isUsableNews(rawData.news),
+    changelog: isUsableChangelog(rawData.changelog),
+  };
+
+  if (fresh.boosted) lastDailyInfoData.boosted = rawData.boosted;
+  if (fresh.worldStatus) lastDailyInfoData.worldStatus = rawData.worldStatus;
+  if (fresh.news) lastDailyInfoData.news = rawData.news;
+  if (fresh.changelog) lastDailyInfoData.changelog = rawData.changelog;
+
+  return {
+    data: { ...lastDailyInfoData },
+    fresh,
+    hasFreshData: Object.values(fresh).some(Boolean),
+    coreFresh: fresh.boosted
+      && fresh.worldStatus
+      && Number(rawData.worldStatus.playersOnline) > 0,
+  };
+};
+
+const buildDailyInfoDescription = ({ boosted, worldStatus, news, changelog }, now = moment()) => {
+  const nextServerSave = getNextServerSaveMoment(now);
+  const nextServerSaveLabel = formatServerSaveLabel(nextServerSave);
+  const timeUntilServerSave = formatTimeLeft(nextServerSave, now);
+
+  let description = '[b]📅 DAILY INFO — RUBINOT[/b]\n';
   description += '━━━━━━━━━━━━━━━━━━\n';
+  description += `[i]${formatSaoPauloDateLabel(now)} • ${WORLD}[/i]\n\n`;
 
   const bossName = boosted && boosted.boss ? sanitize(boosted.boss.name || '') : '';
   const monsterName = boosted && boosted.monster ? sanitize(boosted.monster.name || '') : '';
-  description += `🐲 Boosted Boss: [b]${bossName || '—'}[/b]\n`;
-  description += `👹 Boosted Monster: [b]${monsterName || '—'}[/b]\n`;
+  description += '[b]✨ BOOSTED DO DIA[/b]\n';
+  description += `• 🐲 Boss: [b]${bossName || 'não confirmado agora'}[/b]\n`;
+  description += `• 👹 Monster: [b]${monsterName || 'não confirmado agora'}[/b]\n\n`;
 
+  description += `[b]🌎 ${WORLD.toUpperCase()}[/b]\n`;
   if (worldStatus) {
-    description += `👥 Online no ${WORLD}: [b]${formatNumberBR(worldStatus.playersOnline)}[/b]`;
-    if (worldStatus.record > 0) description += ` (recorde: ${formatNumberBR(worldStatus.record)})`;
-    description += '\n';
+    description += `• 👥 Online agora: [b]${formatNumberBR(worldStatus.playersOnline)}[/b]\n`;
+    if (Number(worldStatus.record) > 0) {
+      description += `• 🏆 Recorde do mundo: [b]${formatNumberBR(worldStatus.record)}[/b]\n`;
+    }
+  } else {
+    description += '• 👥 Online agora: [b]não confirmado agora[/b]\n';
   }
+  description += `• 🕙 Próximo SS: [b]${nextServerSaveLabel}[/b] (em ${timeUntilServerSave})\n\n`;
 
+  description += '[b]📰 NOVIDADES[/b]\n';
   const latest = latestNewsItem(news);
   if (latest) {
     const dateLabel = formatDateBR(latest.date);
-    description += `📰 Última notícia: [b][${latest.category}][/b] ${latest.title}`;
+    description += `• [b][${latest.category}][/b] ${latest.title}`;
     if (dateLabel) description += ` (${dateLabel})`;
     description += '\n';
+  } else {
+    description += '• Nenhuma notícia confirmada agora.\n';
   }
 
   const versions = changelogVersions(changelog);
@@ -318,24 +422,46 @@ const buildDailyInfoDescription = ({ boosted, worldStatus, news, changelog }) =>
     const parts = [];
     if (versions.server) parts.push('Servidor v' + sanitize(versions.server));
     if (versions.client) parts.push('Cliente v' + sanitize(versions.client));
-    description += `🛠️ ${parts.join(' • ')}\n`;
+    description += `• 🛠️ ${parts.join(' • ')}\n`;
   }
+  description += '\n';
 
-  description += '🎁 Daily Reward: colete após o server save (10h)\n';
+  description += '[b]🎁 DAILY REWARD[/b]\n';
+  description += '• Colete após o server save das 10:00.\n\n';
+  description += '[i]Atualiza a cada 10 min • rodada extra pós-SS às 10:02[/i]';
   return description;
 };
 
-const updateDailyInfoChannel = async (teamspeak, data) => {
+const updateDailyInfoChannel = async (teamspeak, data, options = {}) => {
   const channel = await findChannelByName(teamspeak, 'daily info');
   if (!channel) {
     if (!dailyInfoMissingLogged) {
       dailyInfoMissingLogged = true;
       console.log('[EXTRAS] Canal "Daily Info" não encontrado no TS3 — Daily Info pulado (crie o canal ou confira o nome).');
     }
-    return;
+    return false;
   }
   dailyInfoMissingLogged = false;
-  await setChannelDescription(teamspeak, channel, buildDailyInfoDescription(data));
+
+  // API inteira fora (ex.: durante o SS) e já existe uma descrição
+  // boa: mantém exatamente o conteúdo atual em vez de trocar por
+  // campos vazios. A rodada pós-SS/ciclo normal atualiza quando a
+  // API responder.
+  if (options.hasFreshData === false && lastDailyInfoDescription) {
+    if (!dailyInfoStaleLogged) {
+      dailyInfoStaleLogged = true;
+      console.log('[EXTRAS] Daily Info: API sem resposta; mantendo a última descrição até a próxima tentativa.');
+    }
+    return false;
+  }
+
+  const description = buildDailyInfoDescription(data, options.now || moment());
+  const updated = await setChannelDescription(teamspeak, channel, description);
+  if (updated) {
+    lastDailyInfoDescription = description;
+    dailyInfoStaleLogged = false;
+  }
+  return updated;
 };
 
 /* ---------------- Bazaar (canal) ---------------- */
@@ -548,7 +674,7 @@ const buildBazaarDescription = (bazaarResult = {}) => {
 };
 
 const updateBazaarChannel = async (teamspeak, bazaarResult) => {
-  const {
+  let {
     description,
     received,
     active,
@@ -563,8 +689,21 @@ const updateBazaarChannel = async (teamspeak, bazaarResult) => {
   // Diagnóstico no log: recebidos na página filtrada, ativos do
   // mundo nela, quantos terminam antes do SS, quantos foram
   // exibidos por vocação e o total filtrado.
-  if (bazaarResult && bazaarResult.error) {
-    console.log('[EXTRAS] Bazaar: erro consultando a API; canal mostra aviso e tenta no próximo ciclo.');
+  const bazaarApiError = Boolean(bazaarResult && bazaarResult.error);
+  if (bazaarApiError) {
+    // Durante o SS a API pode falhar: se já existe uma descrição
+    // boa, ela fica intacta até a rodada pós-SS/ciclo normal
+    // conseguir consultar de novo. Sem descrição anterior, o
+    // canal mostra o aviso honesto de falha.
+    if (lastSuccessfulBazaarDescription) {
+      description = lastSuccessfulBazaarDescription;
+    }
+    if (!bazaarErrorLogged) {
+      bazaarErrorLogged = true;
+      console.log(lastSuccessfulBazaarDescription
+        ? '[EXTRAS] Bazaar: API sem resposta; mantendo a última descrição até a próxima tentativa.'
+        : '[EXTRAS] Bazaar: erro consultando a API; canal mostra aviso e tenta no próximo ciclo.');
+    }
   } else if (received > 0 && active === 0) {
     const worldsSeen = [...new Set(normalized.map((a) => a.worldName || '(sem mundo)'))].slice(0, 5);
     console.log(`[EXTRAS] Bazaar: ${received} leilões recebidos, 0 ativos no ${WORLD} (total filtrado: ${totalFiltered}, páginas consultadas: ${pagesConsulted}). Mundos na resposta: ${worldsSeen.join(', ')}`);
@@ -594,7 +733,7 @@ const updateBazaarChannel = async (teamspeak, bazaarResult) => {
         bazaarMissingLogged = true;
         console.log('[EXTRAS] Canal Bazaar não encontrado e criação já tentada neste boot — pulando até o próximo restart.');
       }
-      return;
+      return false;
     }
     bazaarCreateAttempted = true;
     try {
@@ -610,10 +749,14 @@ const updateBazaarChannel = async (teamspeak, bazaarResult) => {
       if (channel && getChannelCid(channel)) {
         lastDescriptionByCid.set(String(getChannelCid(channel)), description);
       }
-      return;
+      if (!bazaarApiError) {
+        lastSuccessfulBazaarDescription = description;
+        bazaarErrorLogged = false;
+      }
+      return !bazaarApiError;
     } catch (error) {
       console.error('[EXTRAS] Não consegui criar o canal Bazaar:', error.message || error);
-      return;
+      return false;
     }
   }
 
@@ -623,7 +766,7 @@ const updateBazaarChannel = async (teamspeak, bazaarResult) => {
   // posição se não estiver logo abaixo do Daily Info (era o caso:
   // nasceu abaixo do AFK). Um channelEdit só com tudo junto.
   const cid = getChannelCid(channel);
-  if (!cid) return;
+  if (!cid) return false;
   const editParams = {};
   if (lastDescriptionByCid.get(String(cid)) !== description) {
     editParams.channel_description = description;
@@ -638,6 +781,11 @@ const updateBazaarChannel = async (teamspeak, bazaarResult) => {
     if (editParams.channel_description) lastDescriptionByCid.set(String(cid), description);
     if (needsMove) console.log('[EXTRAS] Canal Bazaar movido pra logo abaixo do Daily Info.');
   }
+  if (!bazaarApiError) {
+    lastSuccessfulBazaarDescription = description;
+    bazaarErrorLogged = false;
+  }
+  return !bazaarApiError;
 };
 
 /* ---------------- alertas ---------------- */
@@ -868,9 +1016,16 @@ export const formatGuildMessage = async (guildName) => {
 
 /* ---------------- ciclo principal ---------------- */
 
-const runExtrasCycle = async (teamspeak) => {
-  if (cycleRunning) return;
+const runExtrasCycle = async (teamspeak, reason = 'normal') => {
+  if (cycleRunning) {
+    return { ok: false, skipped: true, reason };
+  }
   cycleRunning = true;
+  const isPostServerSave = reason === 'post-ss';
+  if (isPostServerSave) {
+    console.log('[EXTRAS] Atualização pós-SS iniciada (Daily Info + Bazaar).');
+  }
+
   try {
     // Busca tudo sequencial (polido com a API e com o page lock).
     const boosted = await tibiaAPI.getBoosted();
@@ -881,17 +1036,36 @@ const runExtrasCycle = async (teamspeak) => {
     const bans = await tibiaAPI.getBans();
     const transfers = await tibiaAPI.getTransfers();
 
+    const dailyInfo = mergeDailyInfoData({ boosted, worldStatus, news, changelog });
+    let dailyInfoUpdated = false;
+    let bazaarUpdated = false;
     if (teamspeak) {
-      await updateDailyInfoChannel(teamspeak, { boosted, worldStatus, news, changelog });
-      await updateBazaarChannel(teamspeak, bazaar);
+      dailyInfoUpdated = await updateDailyInfoChannel(teamspeak, dailyInfo.data, {
+        hasFreshData: dailyInfo.hasFreshData,
+      });
+      bazaarUpdated = await updateBazaarChannel(teamspeak, bazaar);
     }
+
+    // Pra rodada pós-SS ser considerada concluída, o essencial do
+    // novo dia precisa ter voltado: boosted, mundo com players e
+    // Bazaar sem erro. Notícia/changelog podem vir do último dado
+    // bom sem segurar retry.
+    const channelsOk = dailyInfo.coreFresh
+      && dailyInfoUpdated
+      && bazaarUpdated
+      && !(bazaar && bazaar.error);
 
     // Alertas dependem do estado no Mongo. Sem Mongo, pula o ciclo
     // de alertas (nunca avisa sem conseguir registrar o que avisou).
     let state = await loadState();
     if (state === null && !getStateCollection()) {
       console.log('[EXTRAS] Mongo ainda não conectado — alertas pulados neste ciclo.');
-      return;
+      if (isPostServerSave) {
+        console.log(channelsOk
+          ? '[EXTRAS] Atualização pós-SS concluída: Daily Info e Bazaar atualizados.'
+          : '[EXTRAS] Atualização pós-SS ainda incompleta; vou tentar de novo em instantes.');
+      }
+      return { ok: channelsOk, skipped: false, reason };
     }
     state = state || {};
 
@@ -901,17 +1075,70 @@ const runExtrasCycle = async (teamspeak) => {
     state = await checkBanAlerts(teamspeak, bans, state, monitoredMap);
     state = await checkTransferAlerts(teamspeak, transfers, state, monitoredMap);
     await saveState(state);
+
+    if (isPostServerSave) {
+      console.log(channelsOk
+        ? '[EXTRAS] Atualização pós-SS concluída: Daily Info e Bazaar atualizados.'
+        : '[EXTRAS] Atualização pós-SS ainda incompleta; vou tentar de novo em instantes.');
+    }
+    return { ok: channelsOk, skipped: false, reason };
   } catch (error) {
     console.error('[EXTRAS] Erro no ciclo:', error.message || error);
+    return { ok: false, skipped: false, reason, error };
   } finally {
     cycleRunning = false;
   }
 };
 
+const schedulePostServerSaveCycle = (teamspeak, delayMs = null) => {
+  if (postServerSaveTimer) clearTimeout(postServerSaveTimer);
+
+  const delay = delayMs === null
+    ? Math.max(1000, getNextPostServerSaveMoment().valueOf() - Date.now())
+    : delayMs;
+
+  postServerSaveTimer = setTimeout(async () => {
+    postServerSaveTimer = null;
+    postServerSaveAttempt += 1;
+    const result = await runExtrasCycle(teamspeak, 'post-ss');
+
+    if (result.ok) {
+      postServerSaveAttempt = 0;
+      schedulePostServerSaveCycle(teamspeak);
+      return;
+    }
+
+    const retryDelayMs = getPostServerSaveRetryDelayMs(postServerSaveAttempt);
+    if (retryDelayMs) {
+      console.log(
+        '[EXTRAS] Atualização pós-SS: nova tentativa em '
+        + Math.round(retryDelayMs / 60000)
+        + ' min (tentativa '
+        + (postServerSaveAttempt + 1)
+        + ').'
+      );
+      schedulePostServerSaveCycle(teamspeak, retryDelayMs);
+      return;
+    }
+
+    console.log('[EXTRAS] Atualização pós-SS: retries esgotados; o ciclo normal de 10 min continua tentando.');
+    postServerSaveAttempt = 0;
+    schedulePostServerSaveCycle(teamspeak);
+  }, delay);
+};
+
 export const startRubinotExtras = (teamspeak) => {
   if (started) return;
   started = true;
-  console.log('[EXTRAS] Daily Info + Bazaar (canais) e alertas (notícia/versão/ban/transfer) iniciados (ciclo de 10 min).');
+  console.log('[EXTRAS] Daily Info + Bazaar (canais) e alertas (notícia/versão/ban/transfer) iniciados (ciclo de 10 min + rodada pós-SS às 10:02).');
   setTimeout(() => runExtrasCycle(teamspeak), FIRST_RUN_DELAY_MS);
   setInterval(() => runExtrasCycle(teamspeak), CYCLE_MS);
+  schedulePostServerSaveCycle(teamspeak);
+};
+
+// Exportados pra simulação/teste da formatação e do agendamento.
+export {
+  buildDailyInfoDescription,
+  getNextPostServerSaveMoment,
+  getPostServerSaveRetryDelayMs,
 };
