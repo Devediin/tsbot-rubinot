@@ -91,7 +91,7 @@ export default class TibiaAPI {
     return withPageLock(async () => {
       const now = Date.now();
 
-      if (onlineCache.players.length > 0 && (now - onlineCache.timestamp) < 15000) {
+      if (onlineCache.players.length > 0 && (now - onlineCache.timestamp) < 5000) {
         return onlineCache.players;
       }
 
