@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import TibiaAPI from '../tibia';
+import { registerSyncGuild, unregisterSyncGuild } from './sync-guild.js';
 
 const { WORLD_NAME } = process.env;
 
@@ -57,6 +58,13 @@ export const addCharactersByGuildName = async (guildName, type) => (
       const added = results.filter((result) => result && result.added).length;
       const alreadyExists = results.filter((result) => result && result.alreadyExists).length;
 
+      // Registra a guild no sync horário (registro sync_guilds). Uma guild
+      // real que aparece no cadastro de um amigo NUNCA vira alvo do sync
+      // por acidente — só entra aqui quem foi adicionado por guild.
+      try {
+        await registerSyncGuild(guildName, type);
+      } catch (_) {}
+
       resolve({
         added,
         alreadyExists,
@@ -100,11 +108,43 @@ export const removeCharactersByGuildName = async (guildName, type) => {
       console.error(`[CHARACTERS] Erro buscando membros para remoção da guild '${trimmedGuild}':`, e.message);
     }
 
+    // Tira a guild do sync horário (registro sync_guilds).
+    try {
+      await unregisterSyncGuild(trimmedGuild, type);
+    } catch (_) {}
+
     return {
       removed: removedCount,
       guildName: trimmedGuild,
     };
   } catch (error) {
+    throw error;
+  }
+};
+
+export const removeCharactersWithoutGuild = async (type = null) => {
+  try {
+    const query = {
+      $or: [
+        { guildName: null },
+        { guildName: '' },
+        { guildName: { $exists: false } },
+        { guildName: 'null' },
+        { guildName: 'undefined' },
+      ],
+    };
+
+    if (type) {
+      query.type = type;
+    }
+
+    const result = await Characters.deleteMany(query);
+    return {
+      deletedCount: result.deletedCount || 0,
+      type: type || 'all',
+    };
+  } catch (error) {
+    console.error('[REMOVE NO GUILD ERROR]:', error);
     throw error;
   }
 };

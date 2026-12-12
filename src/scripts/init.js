@@ -5,6 +5,9 @@ import { startTwitchTask } from '../api/crone/twitch';
 import { proceesCommand } from '../scripts/command';
 import { sendJoinMessage } from '../scripts/client';
 import { loadTS3Cache } from '../utils/ts3-resolver';
+import { startDescriptionChecker } from '../scripts/description-checker';
+import { startRubinotExtras } from './rubinot-extras.js';
+import { startHeartbeat } from '../utils/heartbeat';
 
 export default async (props = {}) => {
   const host = process.env.TS3_HOST || process.env.HOST || '127.0.0.1';
@@ -61,6 +64,9 @@ export default async (props = {}) => {
         await teamspeak.registerEvent('channel', 0);
 
         startTasks(teamspeak);
+        startDescriptionChecker(teamspeak);
+        startRubinotExtras(teamspeak);
+        startHeartbeat();
 
         if (typeof startTwitchTask === 'function') {
           startTwitchTask(teamspeak);

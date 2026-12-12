@@ -1,3 +1,4 @@
+import axios from 'axios';
 import moment from 'moment';
 import { canDo } from '../utils/permissions';
 import { formatHelpMessage } from '../utils/help';
@@ -6,8 +7,12 @@ import { BOT_NAME, COMMANDS_MAP } from '../utils/constants';
 import { parseLootSession } from '../utils/lootSplit';
 import { lastDeathKillers } from '../api/crone/lists.js';
 import { getOnlineTrackerByName } from '../api/models/online-tracker.js';
+import Characters, { removeCharactersByGuildName, removeCharactersWithoutGuild } from '../api/models/characters.js';
+import HuntLog from '../api/models/hunt-log.js';
+import { findItemByName, getItemPrice } from '../api/data/tibiaMarket';
 import { checkCooldown } from '../utils/cooldown';
 import { getGroupId } from '../utils/ts3-resolver';
+import { formatGuildMessage } from './rubinot-extras.js';
 import TibiaAPI from '../api/tibia/index.js';
 
 const tibiaAPI = new TibiaAPI();
@@ -18,8 +23,11 @@ if (!global.currentFocus) {
 
 const executeCommand = async (command, teamspeak, msgAsList, cid) => (
   new Promise(async (resolve, reject) => {
-    const { exec } = COMMANDS_MAP[command];
-    const response = await exec(teamspeak, msgAsList, cid);
+    const commandConfig = COMMANDS_MAP[command];
+    if (!commandConfig || !commandConfig.exec) {
+      return resolve({ ok: true });
+    }
+    const response = await commandConfig.exec(teamspeak, msgAsList, cid);
 
     if (!response || !response.ok) {
       reject(response?.message || 'Command failed');
@@ -45,6 +53,31 @@ const buildUserGroupsFromCache = (parsedServerGroups = []) => {
   }
 
   return result;
+};
+
+const extractMainFromDescription = (description = '') => {
+  const normalized = String(description)
+    .replace(/\\s/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const match = normalized.match(/Main\s*[:=-]\s*([^|\r\n#,]+)/i);
+  return match ? match[1].trim() : null;
+};
+
+const getShareRange = (level) => {
+  const lvl = Number(level);
+  const min = Math.floor((lvl * 2) / 3);
+  const max = Math.floor((lvl * 3) / 2);
+  return { min, max };
+};
+
+const getVocEmoji = (vocation = '') => {
+  if (vocation.includes('Royal Paladin') || vocation === 'Paladin') return '🏹';
+  if (vocation.includes('Master Sorcerer') || vocation === 'Sorcerer') return '🔥';
+  if (vocation.includes('Elder Druid') || vocation === 'Druid') return '🌿';
+  if (vocation.includes('Elite Knight') || vocation === 'Knight') return '🛡️';
+  if (vocation.includes('Exalted Monk') || vocation === 'Monk') return '🥋';
+  return '❔';
 };
 
 export const proceesCommand = async (event = {}, teamspeak) => {
@@ -120,6 +153,112 @@ ${killers.map(k => `• ${k}`).join('\n')}`
       );
     }
 
+    /* DESC */
+    if (command === '!desc') {
+      return invoker.message(
+`📜 Para se registrar no Rubinot, coloque o nome do seu char na descrição:
+• Clique com o botão direito no SEU nome na lista
+• "Definir descrição" (Set Description)
+• Escreva: Main: NomeDoChar
+
+Exemplo: Main: Edililn`
+      );
+    }
+
+    /* SHARE */
+    if (command === '!share') {
+      msgAsList.shift();
+      const arg = msgAsList.join(' ').trim();
+      try {
+        let level = null;
+        let label = null;
+        if (arg && /^\d{1,4}$/.test(arg)) {
+          level = Number(arg);
+          label = `Level ${level}`;
+        } else {
+          let charName = arg || null;
+          if (!charName) {
+            const clid = propcache.clid;
+            let info = await teamspeak.clientInfo(clid);
+            if (Array.isArray(info)) info = info[0];
+            const desc = info?.client_description || propcache.client_description || '';
+            charName = extractMainFromDescription(desc);
+          }
+          if (!charName) {
+            return invoker.message(
+`🤝 [b]SHARE[/b]
+Use: [b]!share[/b] (lê o Main da sua descrição)
+Ou: [b]!share 400[/b]
+Ou: [b]!share Nome Do Char[/b]`
+            );
+          }
+          label = charName;
+
+          let playersOnline = [];
+          try {
+            playersOnline = await tibiaAPI.getWorldOnline();
+          } catch (_) {}
+          const onlineHit = playersOnline.find(
+            (p) => p.name.toLowerCase() === charName.toLowerCase()
+          );
+          if (onlineHit) {
+            level = Number(onlineHit.level);
+          } else {
+            try {
+              const charData = await tibiaAPI.getCharacterInformation(charName);
+              level = Number(charData?.info?.level);
+            } catch (_) {}
+          }
+          if (!Number.isFinite(level) || level <= 0) {
+            return invoker.message(`❌ Não consegui obter o level de [b]${charName}[/b].`);
+          }
+        }
+
+        const { min, max } = getShareRange(level);
+
+        const friendCharacters = await Characters.find({ type: 'friend' }).lean();
+        const friendNameSet = new Set(
+          friendCharacters.map((f) => String(f.characterName).toLowerCase())
+        );
+
+        let playersOnline = [];
+        try {
+          playersOnline = await tibiaAPI.getWorldOnline();
+        } catch (_) {}
+
+        const inRange = playersOnline
+          .filter((p) => {
+            const lvl = Number(p.level);
+            return (
+              friendNameSet.has(String(p.name).toLowerCase()) &&
+              lvl >= min &&
+              lvl <= max
+            );
+          })
+          .sort((a, b) => Number(b.level) - Number(a.level));
+
+        let response = `🤝 [b]SHARE RANGE[/b] — ${label}\n`;
+        response += `📊 Level base: [b]${level}[/b]\n`;
+        response += `📐 Faixa: [b]${min}[/b] ➜ [b]${max}[/b]\n`;
+        response += `━━━━━━━━━━━━━━━━━━\n`;
+        if (inRange.length === 0) {
+          response += `🟢 Nenhum [b]friend online[/b] no seu share agora.`;
+        } else {
+          response += `🟢 [b]Friends online no share (${inRange.length}):[/b]\n`;
+          for (const p of inRange.slice(0, 25)) {
+            response += `${getVocEmoji(p.vocation)} ${p.name} — [b]${p.level}[/b]\n`;
+          }
+          if (inRange.length > 25) {
+            response += `\n… e mais ${inRange.length - 25}`;
+          }
+        }
+        return invoker.message(response);
+      } catch (error) {
+        console.error('[SHARE ERROR]', error.message || error);
+        return invoker.message('❌ Erro ao calcular share.');
+      }
+    }
+
     /* LOOT */
     if (command === '!loot') {
       msgAsList.shift();
@@ -152,12 +291,69 @@ Log inválido ou incompleto.`
 
         response += '━━━━━━━━━━━━━━━━━━\n';
         response += `Total: [b]${totalKK}kk[/b]\n`;
-        response += `Cada jogador: [b]${perPlayerK}k[/b]\n`;
+        response += `Cada jogador: [b]${perPlayerK}k[/b]\n\n`;
+        response += `📌 Quer registrar essa hunt? Use: [b]!hunt nome da hunt[/b]`;
 
         return invoker.message(response);
 
       } catch {
         return invoker.message('❌ Erro ao processar loot.');
+      }
+    }
+
+    /* HUNT */
+    if (command === '!hunt') {
+      msgAsList.shift();
+      const huntName = msgAsList.join(' ').trim() || 'Hunt';
+      if (!global.lastLootResult) {
+        return invoker.message('❌ Nenhum loot processado. Use !loot antes de !hunt.');
+      }
+      try {
+        await HuntLog.create({
+          name: huntName,
+          participants: global.lastLootResult.players || [],
+          totalProfit: global.lastLootResult.totalProfit || 0,
+          perPlayer: global.lastLootResult.perPlayer || 0,
+          duration: global.lastLootResult.duration || '00:00h',
+          profitPerHour: global.lastLootResult.profitPerHour || 0,
+          submittedBy: client_nickname,
+        });
+        return invoker.message(`✅ Hunt [b]${huntName}[/b] salva com sucesso!`);
+      } catch (error) {
+        console.error('[HUNT ERROR]', error);
+        return invoker.message('❌ Erro ao salvar a hunt.');
+      }
+    }
+
+    /* SPY */
+    if (command === '!spy') {
+      msgAsList.shift();
+      const name = msgAsList.join(' ').trim();
+      if (!name) {
+        return invoker.message('Use: !spy Nome');
+      }
+      try {
+        const response = await axios.get(
+          `https://api.tibiastalker.pl/api/tibia-stalker/v1/characters/${encodeURIComponent(name)}`
+        );
+        const data = response.data;
+        if (!data.possibleInvisibleCharacters || data.possibleInvisibleCharacters.length === 0) {
+          return invoker.message(`🔎 Nenhum secundário encontrado para ${name}.`);
+        }
+        const sorted = data.possibleInvisibleCharacters
+          .sort((a, b) => b.numberOfMatches - a.numberOfMatches)
+          .slice(0, 5);
+        return invoker.message(
+`🕵️ Possíveis personagens de [b]${name}[/b]:
+${sorted
+  .map(
+    (p, i) =>
+      `${i === 0 ? '👑' : '•'} ${p.otherCharacterName} — ${p.numberOfMatches} registros`
+  )
+  .join('\n')}`
+        );
+      } catch {
+        return invoker.message('❌ Erro ao consultar TibiaStalker.');
       }
     }
 
@@ -208,6 +404,153 @@ Log inválido ou incompleto.`
 
       } catch (error) {
         return invoker.message('❌ Erro ao consultar personagem no Rubinot.');
+      }
+    }
+
+    /* GUILD (consulta: membros online da guild) */
+    if (command === '!guild') {
+      msgAsList.shift();
+      const guildName = msgAsList.join(' ').trim();
+      if (!guildName) {
+        return invoker.message('Use: !guild Nome da Guild');
+      }
+      try {
+        return invoker.message(await formatGuildMessage(guildName));
+      } catch (error) {
+        console.error('[GUILD ERROR]', error.message || error);
+        return invoker.message('❌ Erro ao consultar a guild no Rubinot.');
+      }
+    }
+
+    /* CHECKPRICE */
+    if (command === '!checkprice') {
+      msgAsList.shift();
+      const fullInput = msgAsList.join(' ').trim();
+      if (!fullInput) {
+        return invoker.message('Use: !checkprice Nome do Item\nOu: !checkprice Nome do Item, Mundo');
+      }
+      try {
+        const parts = fullInput.split(',');
+        const itemName = parts[0].trim();
+        const server = parts[1] ? parts[1].trim() : 'Antica';
+        const item = await findItemByName(itemName);
+        if (!item) {
+          return invoker.message(`❌ Item não encontrado: ${itemName}`);
+        }
+        const price = await getItemPrice(item.id, server);
+        if (!price) {
+          return invoker.message(`❌ Sem dados de preço para: ${item.wiki_name} em ${server}`);
+        }
+        const formatK = (val) => {
+          if (!val || val === 0) return 'N/A';
+          if (val >= 1000000) return `${(val / 1000000).toFixed(2)}kk`;
+          if (val >= 1000) return `${(val / 1000).toFixed(1)}k`;
+          return `${val} gp`;
+        };
+        return invoker.message(
+`💰 [b]${item.wiki_name}[/b] (${server})
+━━━━━━━━━━━━━━━━━━
+📤 Venda: [b]${formatK(price.sell_offer)}[/b] (${price.sell_offers} ofertas)
+📥 Compra: [b]${formatK(price.buy_offer)}[/b] (${price.buy_offers} ofertas)
+📊 Média mensal venda: ${formatK(price.month_average_sell)}
+📊 Média mensal compra: ${formatK(price.month_average_buy)}`
+        );
+      } catch (error) {
+        console.error('[CHECKPRICE ERROR]', error.message || error);
+        return invoker.message('❌ Erro ao consultar preço.');
+      }
+    }
+
+    /* REMOVE GUILD FRIEND */
+    if (command === '!removeguildfriend' || command === '!removefriendbyguild') {
+      msgAsList.shift();
+      const guildName = msgAsList.join(' ').trim();
+      if (!guildName) {
+        return invoker.message('Use: [b]!removeguildfriend Nome da Guild[/b]');
+      }
+      const isServerAdmin = await isUserServerAdmin(teamspeak, parsedServerGroups);
+      const hasBotPerm = dbUserGroups.some((g) => g.name === 'Bot Admin' || g.name === 'Bot Moderator');
+      if (!isServerAdmin && !hasBotPerm) {
+        return invoker.message('❌ Você não tem permissão para remover guilds.');
+      }
+      try {
+        invoker.message(`⏳ Removendo membros da guild [b]${guildName}[/b] dos Friends...`);
+        const result = await removeCharactersByGuildName(guildName, 'friend');
+        return invoker.message(
+          `✅ [b]GUILD REMOVIDA (FRIENDS)[/b]\n` +
+          `🛡️ Guild: [b]${guildName}[/b]\n` +
+          `🟢 Friends removidos: [b]${result.removed}[/b]`
+        );
+      } catch (error) {
+        console.error('[REMOVEGUILDFRIEND ERROR]', error);
+        return invoker.message(`❌ Erro ao remover guild dos Friends: ${error.message || error}`);
+      }
+    }
+
+    /* REMOVE GUILD ENEMY */
+    if (command === '!removeguildenemy' || command === '!removeenemybyguild') {
+      msgAsList.shift();
+      const guildName = msgAsList.join(' ').trim();
+      if (!guildName) {
+        return invoker.message('Use: [b]!removeguildenemy Nome da Guild[/b]');
+      }
+      const isServerAdmin = await isUserServerAdmin(teamspeak, parsedServerGroups);
+      const hasBotPerm = dbUserGroups.some((g) => g.name === 'Bot Admin' || g.name === 'Bot Moderator');
+      if (!isServerAdmin && !hasBotPerm) {
+        return invoker.message('❌ Você não tem permissão para remover guilds.');
+      }
+      try {
+        invoker.message(`⏳ Removendo membros da guild [b]${guildName}[/b] dos Enemies...`);
+        const result = await removeCharactersByGuildName(guildName, 'enemy');
+        return invoker.message(
+          `✅ [b]GUILD REMOVIDA (ENEMIES)[/b]\n` +
+          `🛡️ Guild: [b]${guildName}[/b]\n` +
+          `🔴 Enemies removidos: [b]${result.removed}[/b]`
+        );
+      } catch (error) {
+        console.error('[REMOVEGUILDENEMY ERROR]', error);
+        return invoker.message(`❌ Erro ao remover guild dos Enemies: ${error.message || error}`);
+      }
+    }
+
+    /* CLEAN NO GUILD (FRIENDS / ENEMIES / ALL) */
+    if (command === '!cleannoguildfriend' || command === '!cleannoguildenemy' || command === '!cleannoguild') {
+      const isServerAdmin = await isUserServerAdmin(teamspeak, parsedServerGroups);
+      const hasBotPerm = dbUserGroups.some((g) => g.name === 'Bot Admin' || g.name === 'Bot Moderator');
+      if (!isServerAdmin && !hasBotPerm) {
+        return invoker.message('❌ Você não tem permissão para executar esta limpeza.');
+      }
+      try {
+        if (command === '!cleannoguildfriend') {
+          const result = await removeCharactersWithoutGuild('friend');
+          return invoker.message(`🧹 [b]Limpeza Concluída[/b]: [b]${result.deletedCount}[/b] Friends sem guild vinculada foram removidos.`);
+        } else if (command === '!cleannoguildenemy') {
+          const result = await removeCharactersWithoutGuild('enemy');
+          return invoker.message(`🧹 [b]Limpeza Concluída[/b]: [b]${result.deletedCount}[/b] Enemies sem guild vinculada foram removidos.`);
+        } else {
+          msgAsList.shift();
+          const subType = (msgAsList[0] || '').toLowerCase();
+          if (subType === 'friend' || subType === 'friends') {
+            const res = await removeCharactersWithoutGuild('friend');
+            return invoker.message(`🧹 [b]Limpeza Concluída[/b]: [b]${res.deletedCount}[/b] Friends sem guild vinculada foram removidos.`);
+          } else if (subType === 'enemy' || subType === 'enemies') {
+            const res = await removeCharactersWithoutGuild('enemy');
+            return invoker.message(`🧹 [b]Limpeza Concluída[/b]: [b]${res.deletedCount}[/b] Enemies sem guild vinculada foram removidos.`);
+          } else {
+            const resFriend = await removeCharactersWithoutGuild('friend');
+            const resEnemy = await removeCharactersWithoutGuild('enemy');
+            return invoker.message(
+              `🧹 [b]LIMPEZA GERAL DE AVULSOS[/b]\n` +
+              `━━━━━━━━━━━━━━━━━━\n` +
+              `🟢 Friends avulsos removidos: [b]${resFriend.deletedCount}[/b]\n` +
+              `🔴 Enemies avulsos removidos: [b]${resEnemy.deletedCount}[/b]\n` +
+              `Total: [b]${resFriend.deletedCount + resEnemy.deletedCount}[/b] registros limpos.`
+            );
+          }
+        }
+      } catch (error) {
+        console.error('[CLEANNOGUILD ERROR]', error);
+        return invoker.message(`❌ Erro ao limpar personagens sem guild: ${error.message || error}`);
       }
     }
 

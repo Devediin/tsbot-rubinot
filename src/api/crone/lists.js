@@ -1,16 +1,17 @@
 import cron from 'node-cron';
 import moment from 'moment';
 import TibiaAPI from '../tibia';
-import Characters from '../models/characters';
+import Characters, { removeCharacter } from '../models/characters';
 import Meta, {
   updateMeta,
   getDeathsCache,
   addDeathsCache,
 } from '../models/meta';
-import {
+import OnlineTracker, {
   upsertOnlineTracker,
   getOnlineTrackerByName,
 } from '../models/online-tracker';
+import { getSyncGuilds } from '../models/sync-guild.js';
 import {
   ensureMonthlyLevelTracker,
   getMonthlyLevelTrackerByName,
@@ -39,12 +40,30 @@ const { WORLD_NAME } = process.env;
 const NEUTRAL_PAGE_SIZE = 50;
 const RECENT_OFFLINE_DEATH_WINDOW_SECONDS = 180;
 
-const tibiaAPI = new TibiaAPI({ worldName: WORLD_NAME || 'Infernum I' });
+const tibiaAPI = new TibiaAPI({ worldName: WORLD_NAME || 'Infernum' });
 let isFastTaskRunning = false;
 let isSlowTaskRunning = false;
+let isNeutralTaskRunning = false;
 const announcedLevelUps = new Map();
 let previousOnlineNames = new Set();
 const recentlyOfflineMap = new Map();
+
+// --- DELETE COM CONFIRMAÇÃO TRIPLA (portado do SPK) ---
+// Um char só é dado como deletado depois de 3 leituras frescas
+// consecutivas de "não existe". Erro de rede/API (throw) NÃO conta:
+// é "desconhecido", não "deletado". O contador zera quando o char
+// reaparece. Depois de confirmado, o char é removido da lista de
+// monitoramento (friend/enemy) pra nunca mais checar nem alertar.
+// "Não existe" no Rubinot: a API de busca volta com player vazio
+// (level 0, vocação 'None', sem last_login). Level 0 é impossível
+// pra um char real (todo char nasce com level 1+), então level 0 =
+// char não existe no servidor. A API NÃO devolve flag notFound
+// explícita — o sinal é esse level 0, por isso a confirmação tripla
+// é obrigatória: uma falha isolada da API só loga [DELETE SUSPEITO].
+const DELETE_CONFIRM_COUNT = 3;
+const deleteNotFoundCount = new Map();
+const deletedAlertedSet = new Set();
+let deleteScanCursor = 0;
 
 const getVocationLabel = ({ vocation = '' }) => {
   if (vocation.includes('Royal Paladin') || vocation === 'Paladin') return '🏹 [RP]';
@@ -188,9 +207,19 @@ const formatExpDiff = (expDiff) => {
   return ` - [color=${color}]${sign}${formatted}[/color]`;
 };
 
-const buildCharacterDescription = async ({ name, vocation, level }, isNeutral = false) => {
+// Neutro online há 12h ou mais direto (720 min) ganha a marca de
+// possível bot. A sessão é medida pelo firstSeenOnline do tracker
+// (a sessão atual, não a soma do dia).
+const BOT_FLAG_MINUTES = 720;
+
+const buildCharacterDescription = async ({ name, vocation, level }, isNeutral = false, trackerByName = null) => {
   if (isNeutral) {
-    return `${getVocationLabel({ vocation })} - ${level} - ${name}\n`;
+    const tracker = trackerByName ? trackerByName.get(String(name).toLowerCase()) : null;
+    const firstSeen = tracker ? tracker.firstSeenOnline : null;
+    const duration = firstSeen ? formatOnlineDuration(firstSeen) : '0m';
+    const totalMinutes = firstSeen ? moment().diff(moment(firstSeen), 'minutes') : 0;
+    const flag = totalMinutes >= BOT_FLAG_MINUTES ? '[color=red][b]⚠ POSSÍVEL BOT[/b][/color] ' : '';
+    return `${flag}${getVocationLabel({ vocation })} - ${level} - ${name} - ${duration}\n`;
   }
 
   const tracker = await getOnlineTrackerByName(name);
@@ -204,24 +233,24 @@ const buildCharacterDescription = async ({ name, vocation, level }, isNeutral = 
   return `${getVocationLabel({ vocation })} - ${level} [${monthlyDiff}] - ${name} - ${onlineDuration}${expLabel}\n`;
 };
 
-const appendProfessionBlock = async (title, list = [], description = '', isNeutral = false) => {
+const appendProfessionBlock = async (title, list = [], description = '', isNeutral = false, trackerByName = null) => {
   if (!list.length) return description;
   let nextDescription = `${description}\n[b]${title} (${list.length})[/b]\n`;
-  for (const character of list) nextDescription += await buildCharacterDescription(character, isNeutral);
+  for (const character of list) nextDescription += await buildCharacterDescription(character, isNeutral, trackerByName);
   return nextDescription;
 };
 
-const generateDescription = async (data = {}, isNeutral = false) => {
+const generateDescription = async (data = {}, isNeutral = false, trackerByName = null) => {
   const { online = [], dbCharacters = [] } = data;
   const { eks, ems, rps, eds, mss, nons } = splitByProfessions(online);
   let description = `[b][color=#00AAFF]Online ${online.length}/${dbCharacters.length}[/color][/b]\n`;
   description += `[size=8][color=#666666]Exp ganha/perdida no dia anterior.[/color][/size]\n`;
-  description = await appendProfessionBlock('🛡️ Elite Knights', eks, description, isNeutral);
-  description = await appendProfessionBlock('🥋 Exalted Monks', ems, description, isNeutral);
-  description = await appendProfessionBlock('🏹 Royal Paladins', rps, description, isNeutral);
-  description = await appendProfessionBlock('🌿 Elder Druids', eds, description, isNeutral);
-  description = await appendProfessionBlock('🔥 Master Sorcerers', mss, description, isNeutral);
-  description = await appendProfessionBlock('❔ No Vocation', nons, description, isNeutral);
+  description = await appendProfessionBlock('🛡️ Elite Knights', eks, description, isNeutral, trackerByName);
+  description = await appendProfessionBlock('🥋 Exalted Monks', ems, description, isNeutral, trackerByName);
+  description = await appendProfessionBlock('🏹 Royal Paladins', rps, description, isNeutral, trackerByName);
+  description = await appendProfessionBlock('🌿 Elder Druids', eds, description, isNeutral, trackerByName);
+  description = await appendProfessionBlock('🔥 Master Sorcerers', mss, description, isNeutral, trackerByName);
+  description = await appendProfessionBlock('❔ No Vocation', nons, description, isNeutral, trackerByName);
   return { online, description, dbCharacters };
 };
 
@@ -407,15 +436,166 @@ const processRubinotGlobalDeaths = async (teamspeak, enemyCharacters = [], frien
   }
 };
 
+// "Não existe" = a API voltou com player vazio (level 0).
+// Erro de rede/API joga exceção e é tratado fora daqui.
+const isCharacterNotFound = (info) => {
+  if (!info) return false;
+  return Number(info.level) === 0;
+};
+
+// Checa delete em rodízio: 1 char offline por ciclo + quem já está
+// com confirmação pendente (re-checado todo ciclo até confirmar 3x
+// ou reaparecer). Char online nem é checado (online = existe).
+// No máximo 4 verificações por ciclo pra não pesar no page lock.
+const processDeleteChecks = async (teamspeak, monitoredCharacters = [], onlineNamesLower = new Set()) => {
+  if (!monitoredCharacters.length) return;
+
+  const queue = [];
+  const queuedKeys = new Set();
+
+  for (const [pendingKey, pendingCount] of deleteNotFoundCount) {
+    if (pendingCount >= DELETE_CONFIRM_COUNT) continue;
+    if (queuedKeys.has(pendingKey)) continue;
+    const match = monitoredCharacters.find((c) => c.characterName && c.characterName.toLowerCase() === pendingKey);
+    if (match) {
+      queue.push(match);
+      queuedKeys.add(pendingKey);
+      if (queue.length >= 3) break;
+    }
+  }
+
+  const offlineCharacters = monitoredCharacters.filter(
+    (c) => c.characterName && !onlineNamesLower.has(c.characterName.toLowerCase()) && !queuedKeys.has(c.characterName.toLowerCase())
+  );
+  if (offlineCharacters.length > 0) {
+    const target = offlineCharacters[deleteScanCursor % offlineCharacters.length];
+    deleteScanCursor = (deleteScanCursor + 1) % offlineCharacters.length;
+    if (target) queue.push(target);
+  }
+
+  for (const char of queue) {
+    const charName = char.characterName;
+    const charKey = charName.toLowerCase();
+    const charType = char.type || 'friend';
+
+    let info = null;
+    try {
+      const result = await tibiaAPI.getCharacterInformation(charName);
+      info = result && result.info ? result.info : null;
+    } catch (error) {
+      // Erro de rede/API: "desconhecido" — não conta, não zera, não alerta.
+      continue;
+    }
+
+    if (isCharacterNotFound(info)) {
+      const prevCount = deleteNotFoundCount.get(charKey) || 0;
+      const confirmCount = prevCount >= DELETE_CONFIRM_COUNT ? DELETE_CONFIRM_COUNT : prevCount + 1;
+      deleteNotFoundCount.set(charKey, confirmCount);
+
+      // 1 ou 2 leituras: pode ser falha isolada da API — só loga e
+      // espera a próxima leitura. NUNCA alerta aqui.
+      if (confirmCount < DELETE_CONFIRM_COUNT) {
+        console.log(`[DELETE SUSPEITO] ${charName} não encontrado no Rubinot (${confirmCount}/${DELETE_CONFIRM_COUNT}) — aguardando confirmação, sem alerta.`);
+        continue;
+      }
+
+      if (deletedAlertedSet.has(charKey)) continue;
+      deletedAlertedSet.add(charKey);
+
+      const tag = charType === 'enemy' ? 'ENEMY' : 'FRIEND';
+      const pokeMsg = `⚠️ [DELETE] [${tag}] ${charName} nao existe mais no Rubinot!`.substring(0, 100);
+      const pmMsg = `[color=#FF0000]━━━━━━━━━━━━━━━━━━━━━━━━━━━━[/color]\n⚠️ [b][color=#FF0000]ALERTA DE DELETE / RENAME[/color][/b]\n[color=#FF0000]━━━━━━━━━━━━━━━━━━━━━━━━━━━━[/color]\nO personagem [b]${charName}[/b] ([b]${tag}[/b]) não foi encontrado no Rubinot!\nStatus: [b][color=#FF0000]DELETADO OU MUDOU DE NOME[/color][/b]\n[color=#FF0000]━━━━━━━━━━━━━━━━━━━━━━━━━━━━[/color]`;
+
+      console.log(`[DELETE DETECTADO] 🚨 ${charName} (${tag}) sumiu do Rubinot!`);
+      if (teamspeak) {
+        await sendMassPoke(teamspeak, pokeMsg);
+        await sendMassPrivateMessage(teamspeak, pmMsg);
+      }
+
+      // Delete confirmado (3x): tira da lista de monitoramento pra
+      // nunca mais checar nem alertar de novo.
+      try {
+        const removed = await removeCharacter({ characterName: charName, type: charType });
+        if (removed && removed.removed) {
+          console.log(`[DELETE REMOVIDO] ${charName} (${tag}) removido da lista de monitoramento.`);
+        } else {
+          console.log(`[DELETE REMOVIDO] ${charName} (${tag}) não estava mais na lista (já removido).`);
+        }
+        deleteNotFoundCount.delete(charKey);
+        deletedAlertedSet.delete(charKey);
+      } catch (error) {
+        console.log(`[DELETE REMOVIDO] Falha ao remover ${charName} da lista: ${error.message} — fica na lista, sem novo alerta nesta execução.`);
+      }
+    } else {
+      // Char existe: zera o contador (reapareceu) e limpa o alerta.
+      if (deleteNotFoundCount.has(charKey) || deletedAlertedSet.has(charKey)) {
+        deleteNotFoundCount.delete(charKey);
+        deletedAlertedSet.delete(charKey);
+      }
+    }
+  }
+};
+
 export const startTasks = (teamspeak) => {
   // Coleta inicial dos dados de EXP ao ligar o bot
   collectExpSnapshots();
 
-  // TAREFA RÁPIDA (PRIORIDADE MÁXIMA): A cada 10 segundos
-  // Processa mortes, up levels, online de Friends e Enemys e pokes instantâneos
-  const fastTask = cron.schedule('*/10 * * * * *', async () => {
+  // TAREFA RÁPIDA (PRIORIDADE MÁXIMA): a cada 5 segundos.
+  // SÓ morte e level-up — nada mais. Todo o resto (canais, grupos,
+  // trackers, foco, AFK, delete) foi pra slowTask de 30s, pra um
+  // ciclo pesado nunca pular/atrasar a detecção.
+  // A morte roda ANTES do getWorldOnline: o scrape da lista online
+  // leva segundos e usa o mesmo page lock da API de mortes, então
+  // buscar online primeiro atrasava o poke de morte à toa.
+  const fastTask = cron.schedule('*/5 * * * * *', async () => {
     if (isFastTaskRunning) return;
     isFastTaskRunning = true;
+
+    try {
+      const enemyCharacters = await Characters.find({ type: 'enemy' });
+      const friendCharacters = await Characters.find({ type: 'friend' });
+
+      const killsToPoke = await processRubinotGlobalDeaths(teamspeak, enemyCharacters, friendCharacters);
+
+      if (killsToPoke.length > 0) {
+        for (const deathData of killsToPoke) {
+          console.log(`[DEATH] ${deathData.shortMessage}`);
+          if (teamspeak) {
+            await sendMassPoke(teamspeak, deathData.shortMessage);
+            await sendMassPrivateMessage(teamspeak, deathData.fullMessage);
+          }
+        }
+      }
+
+      let playersOnline = [];
+      try {
+        playersOnline = await tibiaAPI.getWorldOnline();
+      } catch (e) {
+        console.error('[API] getWorldOnline falhou:', e.message);
+      }
+
+      await processLevelUps(playersOnline, friendCharacters, teamspeak);
+    } catch (error) {
+      console.error('[CRON] Erro na fastTask:', error);
+    } finally {
+      isFastTaskRunning = false;
+    }
+
+  }, { scheduled: false });
+
+  // TAREFA LENTA: a cada 30 segundos.
+  // Tudo que NÃO é morte/level-up: foco, trackers, delete, sync de
+  // grupos de registro, canais Friends/Enemies e mover AFK. Busca a
+  // lista online por conta própria (cache de 5s da API ajuda quando
+  // coincide com um ciclo da fastTask).
+  // O delete fica AQUI, não na fastTask: cada checagem são 2 chamadas
+  // de API no mesmo page lock da morte/level, e até 4 checagens por
+  // ciclo segurando a fastTask atrasaria a detecção — que é a
+  // prioridade. Delete não é urgente: a confirmação tripla continua
+  // igual (3 leituras frescas), só leva ~60-90s em vez de ~20-30s.
+  const slowTask = cron.schedule('*/30 * * * * *', async () => {
+    if (isSlowTaskRunning) return;
+    isSlowTaskRunning = true;
 
     try {
       const enemyCharacters = await Characters.find({ type: 'enemy' });
@@ -448,21 +628,12 @@ export const startTasks = (teamspeak) => {
 
       updateRecentlyOfflineMap(onlinePlayerNames);
 
-      const killsToPoke = await processRubinotGlobalDeaths(teamspeak, enemyCharacters, friendCharacters);
-
-      if (killsToPoke.length > 0) {
-        for (const deathData of killsToPoke) {
-          console.log(`[DEATH] ${deathData.shortMessage}`);
-          if (teamspeak) {
-            await sendMassPoke(teamspeak, deathData.shortMessage);
-            await sendMassPrivateMessage(teamspeak, deathData.fullMessage);
-          }
-        }
-      }
-
-      await processLevelUps(playersOnline, friendCharacters, teamspeak);
       await syncOnlineTrackers(playersOnline);
       await syncMonthlyLevelTrackers(playersOnline);
+
+      // Delete: checa em rodízio 1 char offline por ciclo + pendentes.
+      const onlineNamesLower = new Set([...onlinePlayerNames].map((n) => String(n).toLowerCase()));
+      await processDeleteChecks(teamspeak, [...friendCharacters, ...enemyCharacters], onlineNamesLower);
 
       if (teamspeak) {
         await syncRegistrationGroups(teamspeak);
@@ -480,18 +651,20 @@ export const startTasks = (teamspeak) => {
       }
 
     } catch (error) {
-      console.error('[CRON] Erro na fastTask:', error);
+      console.error('[CRON] Erro na slowTask:', error);
     } finally {
-      isFastTaskRunning = false;
+      isSlowTaskRunning = false;
     }
 
   }, { scheduled: false });
 
-  // TAREFA LENTA (BAIXA PRIORIDADE): A cada 10 minutos
-  // Atualiza as páginas e canais de Neutros ("inglês ver") sem travar o TS3
-  const neutralTask = cron.schedule('0 */10 * * * *', async () => {
-    if (isSlowTaskRunning) return;
-    isSlowTaskRunning = true;
+  // Atualização de neutros, extraída do cron: roda 1x na inicialização
+  // e depois a cada 10 min. O cron sozinho só roda nos marcos
+  // :00/:10/:20/etc — sem essa chamada o bot ligava com os neutros
+  // velhos até o próximo marco.
+  const runNeutralUpdate = async (teamspeak) => {
+    if (isNeutralTaskRunning) return;
+    isNeutralTaskRunning = true;
     try {
       const enemyCharacters = await Characters.find({ type: 'enemy' });
       const friendCharacters = await Characters.find({ type: 'friend' });
@@ -531,7 +704,15 @@ export const startTasks = (teamspeak) => {
           const start = i * NEUTRAL_PAGE_SIZE + 1;
           const end = i * NEUTRAL_PAGE_SIZE + page.length;
           const pageData = { online: page, dbCharacters: page.map(({ name }) => ({ characterName: name, type: 'neutral-auto' })) };
-          const { description } = await generateDescription(pageData, true);
+          // Trackers da página numa única query (pra flag de possível bot
+          // de 12h e o tempo online — sem 1 query por neutro).
+          let trackerByName = null;
+          try {
+            const names = page.map(({ name }) => String(name));
+            const trackers = await OnlineTracker.find({ name: { $in: names } }).lean();
+            trackerByName = new Map((trackers || []).map((t) => [String(t.name).toLowerCase(), t]));
+          } catch (_) {}
+          const { description } = await generateDescription(pageData, true, trackerByName);
           const rangeLabel = `${start}-${end}`;
           await upsertNeutralPageChannel(teamspeak, i, rangeLabel, description);
         }
@@ -541,19 +722,30 @@ export const startTasks = (teamspeak) => {
     } catch (error) {
       console.error('[CRON] Erro na neutralTask:', error);
     } finally {
-      isSlowTaskRunning = false;
+      isNeutralTaskRunning = false;
     }
-  }, { scheduled: false });
+  };
+
+  // TAREFA LENTA (BAIXA PRIORIDADE): A cada 10 minutos
+  // Atualiza as páginas e canais de Neutros ("inglês ver") sem travar o TS3
+  const neutralTask = cron.schedule('0 */10 * * * *', () => runNeutralUpdate(teamspeak), { scheduled: false });
 
   fastTask.start();
+  slowTask.start();
   neutralTask.start();
+  // Neutros de imediato na inicialização (não espera o próximo marco :10).
+  runNeutralUpdate(teamspeak);
 
   // Cron de sincronização de Guildas (a cada 1 hora)
   cron.schedule('0 * * * *', async () => {
     if (!teamspeak) return;
     console.log('[CRON] Buscando guilds para sincronização Rubinot...');
-    const friendGuilds = await Characters.distinct('guildName', { type: 'friend' });
-    const enemyGuilds = await Characters.distinct('guildName', { type: 'enemy' });
+    // Lê SÓ o registro sync_guilds (não o guildName dos personagens).
+    // Uma guild real que aparece no cadastro de um amigo NUNCA vira alvo
+    // do sync por acidente — só entra no registro quem foi adicionado
+    // por guild (!addFriendsByGuild / !addEnemysByGuild).
+    const friendGuilds = await getSyncGuilds('friend');
+    const enemyGuilds = await getSyncGuilds('enemy');
 
     for (const g of friendGuilds) { if (g) await syncGuildsTask(teamspeak, g, 'friend'); }
     for (const g of enemyGuilds) { if (g) await syncGuildsTask(teamspeak, g, 'enemy'); }

@@ -49,7 +49,7 @@ async function getStealthPage() {
 
 export default class TibiaAPI {
   constructor({ worldName } = {}) {
-    this.worldName = worldName || process.env.WORLD_NAME || 'Infernum I';
+    this.worldName = worldName || process.env.WORLD_NAME || 'Infernum';
   }
 
   async requestApi(endpoint) {
@@ -85,13 +85,49 @@ export default class TibiaAPI {
   }
 
   /* -------------------------------------
-     PLAYERS ONLINE (ULTRA-RÁPIDO)
+     PLAYERS ONLINE (API JSON - RAPIDO)
+     /api/worlds/<mundo> devolve players[] com name/level/vocation.
+     Sem scrape de pagina: era o gargalo do level-up (goto + tabela).
+     Se a API falhar, cai pro scrape antigo como reserva.
      ------------------------------------- */
   async getWorldOnline() {
+    const now = Date.now();
+
+    if (onlineCache.players.length > 0 && (now - onlineCache.timestamp) < 2000) {
+      return onlineCache.players;
+    }
+
+    try {
+      const data = await this.requestApi('/api/worlds/' + encodeURIComponent(this.worldName));
+      const rawPlayers = Array.isArray(data.players) ? data.players : [];
+
+      const players = rawPlayers
+        .filter(function (pl) { return pl && pl.name && Number(pl.level) > 0; })
+        .map((pl) => ({
+          name: pl.name,
+          level: Number(pl.level),
+          vocation: pl.vocation || '',
+          world: this.worldName
+        }));
+
+      if (players.length > 0) {
+        onlineCache = { timestamp: now, players };
+        return players;
+      }
+
+      console.error('[RUBINOT API] getWorldOnline: API retornou lista vazia, usando scrape de reserva.');
+    } catch (error) {
+      console.error('[RUBINOT API ERROR] getWorldOnline via API (' + this.worldName + '):', error.message, '- usando scrape de reserva.');
+    }
+
+    return this.getWorldOnlineScrape();
+  }
+
+  async getWorldOnlineScrape() {
     return withPageLock(async () => {
       const now = Date.now();
 
-      if (onlineCache.players.length > 0 && (now - onlineCache.timestamp) < 5000) {
+      if (onlineCache.players.length > 0 && (now - onlineCache.timestamp) < 2000) {
         return onlineCache.players;
       }
 
@@ -140,7 +176,7 @@ export default class TibiaAPI {
         return onlineCache.players;
 
       } catch (error) {
-        console.error(`[RUBINOT API ERROR] getWorldOnline (${this.worldName}):`, error.message);
+        console.error(`[RUBINOT API ERROR] getWorldOnline scrape (${this.worldName}):`, error.message);
         reportError();
         return onlineCache.players;
       }
@@ -371,6 +407,115 @@ export default class TibiaAPI {
     } catch (error) {
       console.error(`[RUBINOT API ERROR] getGlobalDeaths:`, error.message);
       return [];
+    }
+  }
+
+  /* -------------------------------------
+     EXTRAS (Daily Info, watchers e comandos)
+     Todos retornam null/[] em erro — nunca jogam exceção,
+     pra um endpoint fora do ar não derrubar o ciclo.
+     ------------------------------------- */
+
+  // Status do mundo (online + recorde) pro Daily Info.
+  async getWorldStatus() {
+    try {
+      const data = await this.requestApi('/api/worlds/' + encodeURIComponent(this.worldName));
+      return {
+        name: (data.world && data.world.name) || this.worldName,
+        playersOnline: Number(data.playersOnline) || 0,
+        record: Number(data.record) || 0,
+      };
+    } catch (error) {
+      console.error('[RUBINOT API ERROR] getWorldStatus:', error.message);
+      return null;
+    }
+  }
+
+  // Boosted boss + boosted monster do dia.
+  async getBoosted() {
+    try {
+      const data = await this.requestApi('/api/boosted');
+      return {
+        boss: data.boss || null,
+        monster: data.monster || null,
+      };
+    } catch (error) {
+      console.error('[RUBINOT API ERROR] getBoosted:', error.message);
+      return null;
+    }
+  }
+
+  // Notícias (tickers + artigos).
+  async getNews() {
+    try {
+      const data = await this.requestApi('/api/news');
+      return {
+        tickers: Array.isArray(data.tickers) ? data.tickers : [],
+        articles: Array.isArray(data.articles) ? data.articles : [],
+      };
+    } catch (error) {
+      console.error('[RUBINOT API ERROR] getNews:', error.message);
+      return null;
+    }
+  }
+
+  // Changelog (entradas + latest.client / latest.server).
+  async getChangelog() {
+    try {
+      return await this.requestApi('/api/changelog');
+    } catch (error) {
+      console.error('[RUBINOT API ERROR] getChangelog:', error.message);
+      return null;
+    }
+  }
+
+  // Leilões de personagens (bazaar). Sem filtro = vários mundos;
+  // quem chama filtra pelo mundo.
+  async getBazaar() {
+    try {
+      const data = await this.requestApi('/api/bazaar');
+      if (Array.isArray(data)) return data;
+      return data.auctions || data.bazaar || data.items || data.data || [];
+    } catch (error) {
+      console.error('[RUBINOT API ERROR] getBazaar:', error.message);
+      return [];
+    }
+  }
+
+  // Bans recentes.
+  async getBans() {
+    try {
+      const data = await this.requestApi('/api/bans');
+      if (Array.isArray(data)) return data;
+      return data.bans || data.items || data.data || [];
+    } catch (error) {
+      console.error('[RUBINOT API ERROR] getBans:', error.message);
+      return [];
+    }
+  }
+
+  // Transferências recentes entre mundos.
+  async getTransfers() {
+    try {
+      const data = await this.requestApi('/api/transfers');
+      if (Array.isArray(data)) return data;
+      return data.transfers || data.items || data.data || [];
+    } catch (error) {
+      console.error('[RUBINOT API ERROR] getTransfers:', error.message);
+      return [];
+    }
+  }
+
+  // Detalhe da guild (membros com isOnline) pro comando !guild.
+  // Diferente do getGuildInformation (que só devolve nomes, pro sync).
+  async getGuildDetail(guildName) {
+    const trimmedGuild = (guildName || '').trim();
+    if (!trimmedGuild) return null;
+    try {
+      return await this.requestApi('/api/guilds/' + encodeURIComponent(trimmedGuild));
+    } catch (error) {
+      console.error('[RUBINOT API ERROR] getGuildDetail (' + trimmedGuild + '):', error.message);
+      return null;
     }
   }
 }

@@ -3,16 +3,23 @@ import { COMMANDS_MAP } from './constants';
 export const formatHelpMessage = (dbUserGroups = []) => {
 
   let response = `
-[b]⚔️ SPK TEAM - COMANDOS ⚔️[/b]
+[b]⚔️ RUBINOT - COMANDOS ⚔️[/b]
 
 [b]📌 PÚBLICOS[/b]
-!desc - Link para gerar sua descrição
+!desc - Como colocar o nome do char na descrição
+!share [level|nome] - Mostra range e amigos no share
 !loot <log> - Divide loot da hunt
-!hunt <nome> - Salva o último loot como hunt no portal
+!hunt <nome> - Salva o último loot como hunt
 !lk <nome> - Lista os matadores da última morte
 !spy <nome> - Ver possíveis personagens secundários
 !char <nome> - Estatísticas do personagem
-!checkprice <item> - Preço do item (Antica). Ex: !checkprice Gnome Helmet, Ourobra
+!guild <nome> - Membros online da guild
+!checkprice <item> - Preço do item. Ex: !checkprice Gnome Helmet
+!foco <nome> - Ativa/desativa alerta de foco
+
+[b]📢 CANAIS DE INFORMAÇÃO[/b]
+Daily Info - Boosted do dia, online, notícias e versão
+Bazaar - Leilões do Infernum encerrando em breve
 
 
 `;
@@ -28,7 +35,7 @@ export const formatHelpMessage = (dbUserGroups = []) => {
     const commandName = howToUse.split(' ')[0];
 
     // ignora comandos públicos que já mostramos acima
-    const publicCommands = ['!desc','!loot','!lk','!spy','!char'];
+    const publicCommands = ['!desc','!share','!loot','!hunt','!lk','!spy','!char','!guild','!checkprice','!foco'];
     if (publicCommands.includes(commandName)) return;
 
     let isVisible = false;
@@ -44,8 +51,6 @@ export const formatHelpMessage = (dbUserGroups = []) => {
     }
 
   });
-
-  response += `\n🌐 Portal: https://spkteam.duckdns.org\n`;
 
   return response;
 };

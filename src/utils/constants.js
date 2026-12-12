@@ -5,6 +5,7 @@ import {
   removeCharacter,
   addCharactersByGuildName,
   removeCharactersByGuildName,
+  removeCharactersWithoutGuild,
   syncCharactersByGuildName,
 } from '../api/models/characters';
 
@@ -437,6 +438,43 @@ export const COMMANDS_MAP = {
       }
     },
     howToUse: '!syncGuildEnemys ${guild} - sincroniza enemys com a guild atual, removendo quem saiu e adicionando quem entrou',
+  },
+
+  '!cleannoguild': {
+    groups: [ADMIN_GROUP_NAME],
+    exec: async (_, msgAsList) => {
+      try {
+        msgAsList.shift();
+        const subType = (msgAsList[0] || '').toLowerCase();
+        if (subType === 'friend' || subType === 'friends') {
+          const res = await removeCharactersWithoutGuild('friend');
+          return {
+            ok: true,
+            message: `🧹 Limpeza concluída: ${res.deletedCount} friends avulsos removidos.`,
+          };
+        }
+        if (subType === 'enemy' || subType === 'enemies') {
+          const res = await removeCharactersWithoutGuild('enemy');
+          return {
+            ok: true,
+            message: `🧹 Limpeza concluída: ${res.deletedCount} enemies avulsos removidos.`,
+          };
+        }
+        const resFriend = await removeCharactersWithoutGuild('friend');
+        const resEnemy = await removeCharactersWithoutGuild('enemy');
+        return {
+          ok: true,
+          message: `🧹 Limpeza concluída: ${resFriend.deletedCount} friends e ${resEnemy.deletedCount} enemies avulsos removidos.`,
+        };
+      } catch (error) {
+        console.error(error);
+        return {
+          ok: false,
+          message: '❌ Erro ao executar a limpeza de avulsos.',
+        };
+      }
+    },
+    howToUse: '!cleannoguild [friend|enemy] - Limpa cadastros avulsos sem guild (sem argumento limpa os dois)',
   },
 
   '!removeFriend': {
