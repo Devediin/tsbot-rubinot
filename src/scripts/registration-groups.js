@@ -11,10 +11,10 @@ function normalizeDescription(description = '') {
     .trim();
 }
 
-// BUSCA EXCLUSIVA PELA TAG "Rubinot: NomeDoChar"
+// BUSCA PELA TAG "Main: NomeDoChar" (servidor Rubinot separado; tag Rubinot: não é mais necessária)
 function extractMain(description = '') {
   const normalized = normalizeDescription(description);
-  const match = normalized.match(/Rubinot:\s*([^|#-]+)/i);
+  const match = normalized.match(/Main\s*[:=-]\s*([^|\r\n#,]+)/i);
   return match ? match[1].trim() : null;
 }
 
@@ -81,7 +81,7 @@ export const syncRegistrationGroups = async (teamspeak) => {
 
       const main = extractMain(desc);
 
-      if (!dbid || !main) continue; // Ignora quem não tem Rubinot: na descrição
+      if (!dbid || !main) continue; // Ignora quem não tem Main: na descrição
 
       console.log(`[REGSYNC RUBINOT] Cliente: ${nick} | desc: "${desc}" | main Rubinot: "${main}"`);
 
