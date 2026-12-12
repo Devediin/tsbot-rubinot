@@ -8,11 +8,13 @@
 //
 // Ciclo: a cada 10 min (polling moderado — o robots.txt do site
 // bloqueia /api/ pra crawlers), chamadas sequenciais reusando o
-// requestApi/pageLock que já existe. Primeira rodada ~30s depois
-// do boot. Estado (notícias vistas, bans/transfers já avisados,
-// versão do changelog) fica no Mongo, coleção rubinot_extras_state,
-// pra restart não re-avisar coisa antiga. No primeiro boot só
-// registra o estado atual, sem alerta retroativo.
+// requestApi/pageLock que já existe. Primeira rodada ~15s depois
+// do boot (canais populados já nela; o baseline de alerta não
+// segura os canais). Estado (notícias vistas, bans/transfers já
+// avisados, versão do changelog) fica no Mongo, coleção
+// rubinot_extras_state, pra restart não re-avisar coisa antiga.
+// No primeiro boot só registra o estado atual, sem alerta
+// retroativo.
 //
 // Ligado no init.js: startRubinotExtras(teamspeak).
 
@@ -27,12 +29,12 @@ const WORLD = WORLD_NAME || 'Infernum';
 const tibiaAPI = new TibiaAPI({ worldName: WORLD });
 
 const CYCLE_MS = 600000; // 10 min
-const FIRST_RUN_DELAY_MS = 30000;
+const FIRST_RUN_DELAY_MS = 15000;
 const STATE_COLLECTION = 'rubinot_extras_state';
 const MAX_SEEN_KEYS = 300;
 const MAX_NEWS_ALERTS_PER_CYCLE = 3;
 const BAZAAR_CHANNEL_NAME = '[cspacer]Bazaar';
-const BAZAAR_TOP = 10;
+const BAZAAR_TOP_PER_VOCATION = 10;
 
 let started = false;
 let cycleRunning = false;
@@ -100,6 +102,67 @@ const formatTimeLeft = (endMoment) => {
   return days + 'd ' + (hours % 24) + 'h';
 };
 
+// Próximo server save: 10:00 em America/Sao_Paulo. Se agora (no fuso
+// do servidor) é antes das 10:00, o próximo SS é hoje; senão, amanhã.
+// Intl evita depender de moment-timezone, que o bot não usa aqui.
+const SERVER_SAVE_TIME_ZONE = 'America/Sao_Paulo';
+
+const getSaoPauloParts = (date) => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: SERVER_SAVE_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const values = {};
+  for (const part of parts) {
+    if (part.type !== 'literal') values[part.type] = Number(part.value);
+  }
+  return values;
+};
+
+const saoPauloWallTimeToUtcMs = (year, month, day, hour) => {
+  const targetAsUtc = Date.UTC(year, month - 1, day, hour, 0, 0);
+  let utcMs = targetAsUtc;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const parts = getSaoPauloParts(new Date(utcMs));
+    const shownAsUtc = Date.UTC(
+      parts.year, parts.month - 1, parts.day,
+      parts.hour, parts.minute, parts.second
+    );
+    utcMs += targetAsUtc - shownAsUtc;
+  }
+  return utcMs;
+};
+
+const getNextServerSaveMoment = (now = moment()) => {
+  const parts = getSaoPauloParts(now.toDate());
+  let candidateMs = saoPauloWallTimeToUtcMs(parts.year, parts.month, parts.day, 10);
+  if (now.valueOf() >= candidateMs) {
+    const tomorrow = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + 1));
+    candidateMs = saoPauloWallTimeToUtcMs(
+      tomorrow.getUTCFullYear(),
+      tomorrow.getUTCMonth() + 1,
+      tomorrow.getUTCDate(),
+      10
+    );
+  }
+  return moment(candidateMs);
+};
+
+const formatServerSaveLabel = (serverSaveMoment) => new Intl.DateTimeFormat('pt-BR', {
+  timeZone: SERVER_SAVE_TIME_ZONE,
+  day: '2-digit',
+  month: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+}).format(serverSaveMoment.toDate()).replace(',', '');
+
 const getStateCollection = () => {
   if (!mongoose.connection || mongoose.connection.readyState !== 1) return null;
   return mongoose.connection.db.collection(STATE_COLLECTION);
@@ -136,13 +199,39 @@ const capKeys = (keys = []) => keys.slice(-MAX_SEEN_KEYS);
 
 /* ---------------- canais ---------------- */
 
+// channel_order no TS3 NÃO é número sequencial: é o cid do canal que
+// fica ACIMA (0 = topo da lista). Pra um canal ficar logo abaixo de
+// outro, channel_order = cid do canal de cima e cpid = pai dele
+// (mesmo nível). É o padrão já provado no SPK (boss-check/respawn).
+const getChannelName = (channel) => String(
+  (channel && channel.name) || (channel && channel.propcache && channel.propcache.channel_name) || ''
+);
+
+const getChannelCid = (channel) => Number(
+  (channel && channel.cid) || (channel && channel.propcache && channel.propcache.cid) || 0
+);
+
+const getChannelPid = (channel) => Number(
+  (channel && channel.propcache && channel.propcache.channel_pid)
+  || (channel && channel.pid)
+  || (channel && channel.propcache && channel.propcache.pid)
+  || (channel && channel.cpid)
+  || (channel && channel.propcache && channel.propcache.cpid)
+  || 0
+);
+
+const getChannelOrder = (channel) => Number(
+  (channel && channel.propcache && channel.propcache.channel_order) || 0
+);
+
+const findChannelInList = (channels, needle) => {
+  const lowerNeedle = needle.toLowerCase();
+  return (channels || []).find((channel) => getChannelName(channel).toLowerCase().includes(lowerNeedle)) || null;
+};
+
 const findChannelByName = async (teamspeak, needle) => {
   const channels = await teamspeak.channelList();
-  const lowerNeedle = needle.toLowerCase();
-  return (channels || []).find(({ propcache }) => {
-    const name = (propcache && propcache.channel_name) || '';
-    return name.toLowerCase().includes(lowerNeedle);
-  }) || null;
+  return findChannelInList(channels, needle);
 };
 
 // Edita a descrição só se mudou (não spamma o log do TS3 à toa).
@@ -251,60 +340,253 @@ const updateDailyInfoChannel = async (teamspeak, data) => {
 
 /* ---------------- Bazaar (canal) ---------------- */
 
+// O canal Bazaar fica LOGO ABAIXO do Daily Info (pedido do Edson —
+// na primeira versão ele nasceu abaixo do AFK, no fim da lista).
+// Posição conferida a cada ciclo e corrigida se estiver errada,
+// igual o respawn-checker do SPK faz.
+let bazaarAnchorMissingLogged = false;
+
+const auctionWorldName = (item) => {
+  const raw = pick(item, ['worldName', 'world', 'server', 'world_name']);
+  if (!raw) return '';
+  if (typeof raw === 'string') return raw.trim();
+  if (typeof raw === 'object' && raw.name) return String(raw.name).trim();
+  return '';
+};
+
 const normalizeAuction = (item) => {
   if (!item) return null;
-  const name = pick(item, ['name', 'characterName']) || (item.character && item.character.name) || null;
-  const endMoment = parseDateValue(item.auctionEnd);
+  const name = pick(item, ['name', 'characterName', 'charName']) || (item.character && item.character.name) || null;
+  // auctionEnd é epoch em segundos na API. Sem data legível não dá
+  // pra afirmar que termina antes do SS, então o leilão fica fora
+  // do recorte do canal (mas continua contado nos recebidos).
+  const endMoment = parseDateValue(pick(item, ['auctionEnd', 'endDate', 'endsAt', 'auction_end', 'end']));
+  // currentValue vem 0 quando ainda não há lance; nesse caso o
+  // preço que interessa é o inicial.
+  const currentValue = Number(item.currentValue);
+  const startingValue = Number(item.startingValue);
+  const price = Number.isFinite(currentValue) && currentValue > 0
+    ? currentValue
+    : (Number.isFinite(startingValue) && startingValue > 0
+      ? startingValue
+      : pick(item, ['currentBid', 'price']));
   return {
     name: name ? sanitize(name) : 'Personagem',
     level: Number(item.level) || 0,
     vocation: sanitize(item.vocationName || item.vocation || ''),
-    worldName: item.worldName || '',
-    price: pick(item, ['currentValue', 'startingValue']),
+    worldName: auctionWorldName(item),
+    price,
     endMoment,
   };
 };
 
-const buildBazaarDescription = (auctions = []) => {
+// Aceita array direto ou objeto embrulhado ({ auctions: [...] } etc.),
+// pra uma mudança de formato da API não zerar o canal em silêncio.
+const unwrapAuctions = (auctions) => {
+  if (Array.isArray(auctions)) return auctions;
+  if (auctions && typeof auctions === 'object') {
+    for (const key of ['auctions', 'bazaar', 'items', 'data', 'results']) {
+      if (Array.isArray(auctions[key])) return auctions[key];
+    }
+  }
+  return [];
+};
+
+// Ordem fixa das seções no canal. Vocação fora da lista (ou sem
+// vocação na API) vai pro fim, na ordem em que aparece entre os
+// leilões que terminam primeiro.
+const BAZAAR_VOCATION_ORDER = [
+  'Elite Knight',
+  'Knight',
+  'Royal Paladin',
+  'Paladin',
+  'Elder Druid',
+  'Druid',
+  'Master Sorcerer',
+  'Sorcerer',
+  'Exalted Monk',
+  'Monk',
+];
+
+const BAZAAR_VOCATION_ICONS = {
+  'Elite Knight': '⚔️',
+  Knight: '⚔️',
+  'Royal Paladin': '🏹',
+  Paladin: '🏹',
+  'Elder Druid': '🌿',
+  Druid: '🌿',
+  'Master Sorcerer': '🔮',
+  Sorcerer: '🔮',
+  'Exalted Monk': '👊',
+  Monk: '👊',
+};
+
+const bazaarVocationOrderIndex = (vocation) => {
+  const index = BAZAAR_VOCATION_ORDER.indexOf(vocation);
+  return index === -1 ? BAZAAR_VOCATION_ORDER.length : index;
+};
+
+// Agrupa mantendo, dentro de cada vocação, a ordem de encerramento
+// (a lista de entrada já vem ordenada por auctionEnd).
+const groupBazaarAuctionsByVocation = (auctions) => {
+  const groupsByVocation = new Map();
+  for (const auction of auctions) {
+    const vocation = auction.vocation || 'Sem vocação';
+    if (!groupsByVocation.has(vocation)) {
+      groupsByVocation.set(vocation, { vocation, auctions: [] });
+    }
+    groupsByVocation.get(vocation).auctions.push(auction);
+  }
+  return [...groupsByVocation.values()]
+    .sort((a, b) => bazaarVocationOrderIndex(a.vocation) - bazaarVocationOrderIndex(b.vocation));
+};
+
+const buildBazaarDescription = (bazaarResult = {}) => {
+  const result = Array.isArray(bazaarResult) ? { auctions: bazaarResult } : (bazaarResult || {});
+  const auctions = unwrapAuctions(result.auctions || result);
   const now = moment();
-  const infernumAuctions = auctions
-    .map(normalizeAuction)
-    .filter(Boolean)
-    .filter((auction) => String(auction.worldName).toLowerCase() === WORLD.toLowerCase())
-    .filter((auction) => !auction.endMoment || auction.endMoment.isAfter(now))
-    .sort((a, b) => {
-      if (!a.endMoment) return 1;
-      if (!b.endMoment) return -1;
-      return a.endMoment.valueOf() - b.endMoment.valueOf();
-    });
+  const nextServerSave = getNextServerSaveMoment(now);
+  const serverSaveLabel = formatServerSaveLabel(nextServerSave);
+  const normalized = auctions.map(normalizeAuction).filter(Boolean);
+  const worldAuctions = normalized.filter(
+    (auction) => auction.worldName.toLowerCase() === WORLD.toLowerCase()
+  );
+  // Recorte pedido: só o que termina antes do próximo SS, agrupado
+  // por vocação, no máximo BAZAAR_TOP_PER_VOCATION por vocação e
+  // quem termina primeiro na frente dentro de cada seção.
+  const endingBeforeServerSave = worldAuctions
+    .filter((auction) => auction.endMoment
+      && auction.endMoment.isAfter(now)
+      && auction.endMoment.isBefore(nextServerSave))
+    .sort((a, b) => a.endMoment.valueOf() - b.endMoment.valueOf());
+  const totalFiltered = Number(result.total) || worldAuctions.length;
+  const pagesConsulted = Number(result.pagesConsulted) || 1;
 
   let description = `[b]🏷️ BAZAAR — ${WORLD}[/b]\n`;
   description += '━━━━━━━━━━━━━━━━━━\n';
+  description += `Leilões terminando antes do próximo SS (${serverSaveLabel}), por vocação (até ${BAZAAR_TOP_PER_VOCATION} por vocação):\n\n`;
 
-  if (infernumAuctions.length === 0) {
-    description += `Nenhum leilão do ${WORLD} no momento.\n`;
-    return description;
+  if (result.error) {
+    description += 'Não consegui consultar os leilões agora. Tento de novo no próximo ciclo.\n';
+    description += '\nAtualiza a cada 10 min.';
+    return {
+      description,
+      received: 0,
+      active: 0,
+      endingBeforeServerSave: 0,
+      shown: 0,
+      vocationGroups: 0,
+      totalFiltered: 0,
+      pagesConsulted: 0,
+      normalized,
+      nextServerSave,
+    };
   }
 
-  description += `Leilões encerrando em breve (${infernumAuctions.length} no ${WORLD}):\n\n`;
-  for (const auction of infernumAuctions.slice(0, BAZAAR_TOP)) {
-    const priceLabel = auction.price !== null ? '💰 ' + formatNumberBR(auction.price) : '💰 —';
-    const timeLabel = auction.endMoment ? '⏳ ' + formatTimeLeft(auction.endMoment) : '';
-    description += `• [b]${auction.name}[/b] — ${auction.level} ${auction.vocation} — ${priceLabel}${timeLabel ? ' — ' + timeLabel : ''}\n`;
+  if (endingBeforeServerSave.length === 0) {
+    description += `Nenhum leilão do ${WORLD} termina antes do próximo SS (${serverSaveLabel}).\n`;
+    if (totalFiltered > 0) {
+      description += `Há ${formatNumberBR(totalFiltered)} leilões ativos do ${WORLD} no total.\n`;
+    }
+    description += '\nAtualiza a cada 10 min.';
+    return {
+      description,
+      received: normalized.length,
+      active: worldAuctions.length,
+      endingBeforeServerSave: 0,
+      shown: 0,
+      vocationGroups: 0,
+      totalFiltered,
+      pagesConsulted,
+      normalized,
+      nextServerSave,
+    };
   }
-  if (infernumAuctions.length > BAZAAR_TOP) {
-    description += `\n… e mais ${infernumAuctions.length - BAZAAR_TOP} leilões no site.\n`;
+
+  const vocationGroups = groupBazaarAuctionsByVocation(endingBeforeServerSave);
+  let shown = 0;
+
+  for (let groupIndex = 0; groupIndex < vocationGroups.length; groupIndex++) {
+    const group = vocationGroups[groupIndex];
+    const groupShown = group.auctions.slice(0, BAZAAR_TOP_PER_VOCATION);
+    shown += groupShown.length;
+
+    if (groupIndex > 0) description += '\n';
+    const icon = BAZAAR_VOCATION_ICONS[group.vocation] || '🔹';
+    const countLabel = group.auctions.length > groupShown.length
+      ? `${groupShown.length} de ${group.auctions.length}`
+      : String(groupShown.length);
+    description += `[b]${icon} ${group.vocation}[/b] (${countLabel})\n`;
+
+    for (const auction of groupShown) {
+      const priceLabel = auction.price !== null && auction.price !== undefined
+        ? '💰 ' + formatNumberBR(auction.price)
+        : '💰 —';
+      const timeLabel = '⏳ ' + formatTimeLeft(auction.endMoment);
+      const levelLabel = auction.level > 0 ? `lvl ${auction.level}` : 'lvl —';
+      description += `• [b]${auction.name}[/b] — ${levelLabel} — ${priceLabel} — ${timeLabel}\n`;
+    }
+
+    if (group.auctions.length > groupShown.length) {
+      description += `… e mais ${group.auctions.length - groupShown.length} ${group.vocation} terminando antes do SS.\n`;
+    }
   }
-  return description;
+
+  description += '\nAtualiza a cada 10 min.';
+  return {
+    description,
+    received: normalized.length,
+    active: worldAuctions.length,
+    endingBeforeServerSave: endingBeforeServerSave.length,
+    shown,
+    vocationGroups: vocationGroups.length,
+    totalFiltered,
+    pagesConsulted,
+    normalized,
+    nextServerSave,
+  };
 };
 
-const updateBazaarChannel = async (teamspeak, auctions) => {
-  const description = buildBazaarDescription(auctions);
-  let channel = await findChannelByName(teamspeak, 'bazaar');
+const updateBazaarChannel = async (teamspeak, bazaarResult) => {
+  const {
+    description,
+    received,
+    active,
+    endingBeforeServerSave,
+    shown,
+    vocationGroups,
+    totalFiltered,
+    pagesConsulted,
+    normalized,
+  } = buildBazaarDescription(bazaarResult);
+
+  // Diagnóstico no log: recebidos na página filtrada, ativos do
+  // mundo nela, quantos terminam antes do SS, quantos foram
+  // exibidos por vocação e o total filtrado.
+  if (bazaarResult && bazaarResult.error) {
+    console.log('[EXTRAS] Bazaar: erro consultando a API; canal mostra aviso e tenta no próximo ciclo.');
+  } else if (received > 0 && active === 0) {
+    const worldsSeen = [...new Set(normalized.map((a) => a.worldName || '(sem mundo)'))].slice(0, 5);
+    console.log(`[EXTRAS] Bazaar: ${received} leilões recebidos, 0 ativos no ${WORLD} (total filtrado: ${totalFiltered}, páginas consultadas: ${pagesConsulted}). Mundos na resposta: ${worldsSeen.join(', ')}`);
+  } else {
+    console.log(`[EXTRAS] Bazaar: ${received} leilões recebidos, ${active} ativos no ${WORLD}, ${endingBeforeServerSave} terminando antes do próximo SS, ${shown} exibidos em ${vocationGroups} vocações (até ${BAZAAR_TOP_PER_VOCATION} por vocação; total filtrado: ${totalFiltered}, páginas consultadas: ${pagesConsulted}).`);
+  }
+
+  const channels = await teamspeak.channelList();
+  const dailyInfoChannel = findChannelInList(channels, 'daily info');
+  const anchorCid = dailyInfoChannel ? getChannelCid(dailyInfoChannel) : 0;
+  const anchorPid = dailyInfoChannel ? getChannelPid(dailyInfoChannel) : 0;
+  if (!anchorCid && !bazaarAnchorMissingLogged) {
+    bazaarAnchorMissingLogged = true;
+    console.log('[EXTRAS] Canal "Daily Info" não encontrado — Bazaar fica onde está (sem âncora pra posicionar abaixo).');
+  }
+  if (anchorCid) bazaarAnchorMissingLogged = false;
+
+  let channel = findChannelInList(channels, 'bazaar');
 
   if (!channel) {
-    // Canal novo: cria 1x por boot, seguindo o padrão dos canais de
-    // informação do bot (espaçador permanente, ninguém entra). Se a
+    // Canal novo: cria 1x por boot, já logo abaixo do Daily Info
+    // (channel_order = cid do Daily Info, cpid = pai dele). Se a
     // criação falhar (permissão), loga e pula — tenta de novo no
     // próximo restart, sem spammar tentativa a cada ciclo.
     if (bazaarCreateAttempted) {
@@ -321,11 +603,12 @@ const updateBazaarChannel = async (teamspeak, auctions) => {
         channel_maxclients: 0,
         channel_flag_maxclients_unlimited: 0,
         channel_description: description,
+        ...(anchorCid ? { cpid: anchorPid, channel_order: anchorCid } : {}),
       });
-      console.log('[EXTRAS] Canal Bazaar criado: ' + BAZAAR_CHANNEL_NAME);
+      console.log('[EXTRAS] Canal Bazaar criado: ' + BAZAAR_CHANNEL_NAME + (anchorCid ? ' (logo abaixo do Daily Info)' : ''));
       channel = await findChannelByName(teamspeak, 'bazaar');
-      if (channel && channel.propcache && channel.propcache.cid) {
-        lastDescriptionByCid.set(String(channel.propcache.cid), description);
+      if (channel && getChannelCid(channel)) {
+        lastDescriptionByCid.set(String(getChannelCid(channel)), description);
       }
       return;
     } catch (error) {
@@ -335,7 +618,26 @@ const updateBazaarChannel = async (teamspeak, auctions) => {
   }
 
   bazaarMissingLogged = false;
-  await setChannelDescription(teamspeak, channel, description);
+
+  // Canal já existe: atualiza a descrição se mudou E corrige a
+  // posição se não estiver logo abaixo do Daily Info (era o caso:
+  // nasceu abaixo do AFK). Um channelEdit só com tudo junto.
+  const cid = getChannelCid(channel);
+  if (!cid) return;
+  const editParams = {};
+  if (lastDescriptionByCid.get(String(cid)) !== description) {
+    editParams.channel_description = description;
+  }
+  const needsMove = anchorCid > 0 && (getChannelOrder(channel) !== anchorCid || getChannelPid(channel) !== anchorPid);
+  if (needsMove) {
+    editParams.channel_order = anchorCid;
+    editParams.cpid = anchorPid;
+  }
+  if (Object.keys(editParams).length > 0) {
+    await teamspeak.channelEdit(cid, editParams);
+    if (editParams.channel_description) lastDescriptionByCid.set(String(cid), description);
+    if (needsMove) console.log('[EXTRAS] Canal Bazaar movido pra logo abaixo do Daily Info.');
+  }
 };
 
 /* ---------------- alertas ---------------- */

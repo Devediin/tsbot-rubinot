@@ -24,6 +24,13 @@ let onlineCache = {
   players: []
 };
 
+// ID confirmado na resposta de filtros do /api/bazaar. O cache evita
+// uma requisição extra de descoberta no mundo principal do bot; para
+// outro mundo, o ID é descoberto em filters.worlds e reutilizado.
+const bazaarWorldIdCache = new Map([
+  ['infernum', 38]
+]);
+
 async function getStealthPage() {
   if (browserInstance && activePage && !activePage.isClosed()) {
     return activePage;
@@ -208,6 +215,36 @@ export default class TibiaAPI {
     } catch (error) {
       console.error(`[RUBINOT API ERROR] getHighscores (Página ${page}):`, error.message);
       return { data: { highscores: { highscore_list: [] } } };
+    }
+  }
+
+  /* -------------------------------------
+     LEVEL DO PERSONAGEM (1 chamada só)
+     Pra detecção rápida de level-up: a lista online
+     (/api/worlds/<mundo>) só refresca a cada ~2min no
+     servidor, então o level dela vem defasado. A busca
+     individual pode ser mais fresca — é o que estamos
+     testando. Diferente do getCharacterInformation, NÃO
+     busca mortes junto (seria 1 chamada extra por char).
+     Retorna null em erro/char inexistente — nunca joga
+     exceção, pra quem chama cair pra lista online.
+     ------------------------------------- */
+  async getCharacterLevel(characterName) {
+    try {
+      const encodedName = encodeURIComponent(characterName);
+      const data = await this.requestApi(`/api/characters/search?name=${encodedName}`);
+      const player = (data && data.player) || {};
+      const level = Number(player.level);
+      if (!Number.isFinite(level) || level <= 0) return null;
+      return {
+        name: player.name || characterName,
+        level,
+        vocation: player.vocation || '',
+        world: player.world || this.worldName,
+      };
+    } catch (error) {
+      console.error(`[RUBINOT API ERROR] getCharacterLevel (${characterName}):`, error.message);
+      return null;
     }
   }
 
@@ -469,16 +506,67 @@ export default class TibiaAPI {
     }
   }
 
-  // Leilões de personagens (bazaar). Sem filtro = vários mundos;
-  // quem chama filtra pelo mundo.
+  // Descobre o ID numérico do mundo na lista de filtros do bazaar.
+  // Infernum já vem no cache acima, então no uso normal isto não faz
+  // requisição nenhuma; só mundos diferentes pagam 1 descoberta.
+  async resolveBazaarWorldId() {
+    const cacheKey = String(this.worldName || '').trim().toLowerCase();
+    if (bazaarWorldIdCache.has(cacheKey)) return bazaarWorldIdCache.get(cacheKey);
+
+    const data = await this.requestApi('/api/bazaar?page=1');
+    const worlds = data && data.filters && Array.isArray(data.filters.worlds)
+      ? data.filters.worlds
+      : [];
+    const found = worlds.find(
+      (world) => world && String(world.name || '').trim().toLowerCase() === cacheKey
+    );
+    const worldId = found ? Number(found.id) : null;
+    if (Number.isFinite(worldId) && worldId > 0) {
+      bazaarWorldIdCache.set(cacheKey, worldId);
+      return worldId;
+    }
+    return null;
+  }
+
+  // Leilões de personagens (bazaar), já filtrados pelo mundo do bot.
+  // Confirmado na API: o parâmetro é world=<id numérico> (ex.:
+  // /api/bazaar?world=38 retorna só Infernum, com pagination.total
+  // bem menor que o total geral). Sem o filtro, a API devolve só a
+  // página 1 de todos os mundos (25 de 800+), o que fazia o canal
+  // mostrar falso vazio. Uma requisição por ciclo é suficiente: a
+  // página filtrada vem ordenada por encerramento, e quem chama só
+  // mostra os que terminam antes do próximo server save.
   async getBazaar() {
     try {
-      const data = await this.requestApi('/api/bazaar');
-      if (Array.isArray(data)) return data;
-      return data.auctions || data.bazaar || data.items || data.data || [];
+      const worldId = await this.resolveBazaarWorldId();
+      const endpoint = worldId ? `/api/bazaar?world=${worldId}` : '/api/bazaar';
+      const data = await this.requestApi(endpoint);
+      const auctions = Array.isArray(data)
+        ? data
+        : (data.auctions || data.bazaar || data.items || data.data || []);
+      const pagination = (!Array.isArray(data) && data.pagination) || {};
+      return {
+        auctions: Array.isArray(auctions) ? auctions : [],
+        total: Number(pagination.total) || (Array.isArray(auctions) ? auctions.length : 0),
+        totalPages: Number(pagination.totalPages) || 1,
+        page: Number(pagination.page) || 1,
+        pagesConsulted: 1,
+        filtered: Boolean(worldId),
+        worldId: worldId || null,
+        error: false,
+      };
     } catch (error) {
       console.error('[RUBINOT API ERROR] getBazaar:', error.message);
-      return [];
+      return {
+        auctions: [],
+        total: 0,
+        totalPages: 0,
+        page: 0,
+        pagesConsulted: 0,
+        filtered: false,
+        worldId: null,
+        error: true,
+      };
     }
   }
 

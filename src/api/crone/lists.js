@@ -45,6 +45,29 @@ let isFastTaskRunning = false;
 let isSlowTaskRunning = false;
 let isNeutralTaskRunning = false;
 const announcedLevelUps = new Map();
+
+// --- LEVEL-UP RÁPIDO VIA CONSULTA INDIVIDUAL ---
+// A lista online (/api/worlds/<mundo>) só refresca a cada ~2min no
+// servidor do Rubinot (2 medições reais: anúncio 2m17s depois do
+// level, idêntico). O bot já checa a cada 5s — quem atrasa é a
+// fonte. A busca individual (/api/characters/search) pode ser mais
+// fresca; é o teste. Pra não disparar o Cloudflare, o polling é
+// gentil: rodízio de no máximo 4 monitorados online por ciclo de
+// 5s, chamadas sequenciais pelo pageLock existente (sem rajada).
+// Com poucos online, todos são checados a cada ciclo (5s); com
+// muitos, cada um a cada ~ceil(N/4)*5s (ex: 20 online -> ~25s).
+// Teto de tempo: nenhuma consulta de level começa depois de 3,5s
+// de ciclo, pra fastTask não estourar os 5s e pular ciclo de morte.
+const LEVEL_CHECK_MAX_PER_CYCLE = 4;
+const LEVEL_CHECK_TIME_BUDGET_MS = 3500;
+const LEVEL_FRESH_WINDOW_MS = 180000;
+let levelCheckCursor = 0;
+let levelCheckBudgetLogAt = 0;
+// Último level visto pela consulta individual (fonte fresca), por
+// nome em minúsculas. Serve pra lista online defasada NÃO desfazer
+// um level-up já anunciado: se a lista ainda mostra o level velho,
+// ela é ignorada enquanto a leitura fresca for recente.
+const freshCharacterLevels = new Map();
 let previousOnlineNames = new Set();
 const recentlyOfflineMap = new Map();
 
@@ -207,6 +230,34 @@ const formatExpDiff = (expDiff) => {
   return ` - [color=${color}]${sign}${formatted}[/color]`;
 };
 
+// Rank e experiência total vêm do cache que o EXP tracker já monta
+// a partir dos highscores (snapshot diário pós server save). Assim
+// os canais Friends/Enemies ganham a informação sem nenhuma
+// requisição nova: nada de consultar cada personagem a cada 30s
+// nem aumentar a pressão no Cloudflare. Personagem fora do snapshot
+// (ex.: fora das páginas coletadas) simplesmente não mostra o trecho.
+const formatExperienceTotal = (experience) => {
+  const value = Number(experience);
+  if (!Number.isFinite(value) || value <= 0) return '';
+  if (value >= 1000000000) return `${(value / 1000000000).toFixed(2)}kkk`;
+  if (value >= 1000000) return `${(value / 1000000).toFixed(2)}kk`;
+  if (value >= 1000) return `${(value / 1000).toFixed(1)}k`;
+  return `${Math.round(value)}`;
+};
+
+const formatRankExperienceLabel = (expData) => {
+  if (!expData) return '';
+
+  const parts = [];
+  const rank = Number(expData.rank);
+  if (Number.isFinite(rank) && rank > 0) parts.push(`Rank #${Math.round(rank)}`);
+
+  const experience = formatExperienceTotal(expData.experience);
+  if (experience) parts.push(`Exp ${experience}`);
+
+  return parts.length ? ` - ${parts.join(' - ')}` : '';
+};
+
 // Neutro online há 12h ou mais direto (720 min) ganha a marca de
 // possível bot. A sessão é medida pelo firstSeenOnline do tracker
 // (a sessão atual, não a soma do dia).
@@ -228,9 +279,10 @@ const buildCharacterDescription = async ({ name, vocation, level }, isNeutral = 
   const monthlyDiff = monthlyTracker ? formatMonthlyLevelDiff(monthlyTracker.startLevel, level) : '+0';
 
   const expData = global.dailyExpCache?.[name.toLowerCase()];
+  const rankExperienceLabel = formatRankExperienceLabel(expData);
   const expLabel = expData ? formatExpDiff(expData.expDiff) : '';
 
-  return `${getVocationLabel({ vocation })} - ${level} [${monthlyDiff}] - ${name} - ${onlineDuration}${expLabel}\n`;
+  return `${getVocationLabel({ vocation })} - ${level} [${monthlyDiff}] - ${name}${rankExperienceLabel} - ${onlineDuration}${expLabel}\n`;
 };
 
 const appendProfessionBlock = async (title, list = [], description = '', isNeutral = false, trackerByName = null) => {
@@ -244,7 +296,9 @@ const generateDescription = async (data = {}, isNeutral = false, trackerByName =
   const { online = [], dbCharacters = [] } = data;
   const { eks, ems, rps, eds, mss, nons } = splitByProfessions(online);
   let description = `[b][color=#00AAFF]Online ${online.length}/${dbCharacters.length}[/color][/b]\n`;
-  description += `[size=8][color=#666666]Exp ganha/perdida no dia anterior.[/color][/size]\n`;
+  if (!isNeutral) {
+    description += `[size=8][color=#666666]Rank/exp total do snapshot diário; último valor é a exp ganha/perdida no dia anterior.[/color][/size]\n`;
+  }
   description = await appendProfessionBlock('🛡️ Elite Knights', eks, description, isNeutral, trackerByName);
   description = await appendProfessionBlock('🥋 Exalted Monks', ems, description, isNeutral, trackerByName);
   description = await appendProfessionBlock('🏹 Royal Paladins', rps, description, isNeutral, trackerByName);
@@ -279,12 +333,53 @@ const paginateList = (items = [], pageSize = 50) => {
   return pages;
 };
 
+// Cura única dos firstSeenOnline corrompidos (ver syncOnlineTrackers).
+let staleTrackersHealed = false;
+
 const syncOnlineTrackers = async (playersOnline = []) => {
   const onlineNames = new Set(playersOnline.map(({ name }) => name));
   for (const player of playersOnline) await upsertOnlineTracker({ name: player.name, isOnline: true });
   const trackedCharacters = await Characters.find({});
   for (const { characterName } of trackedCharacters) {
     if (!onlineNames.has(characterName)) await upsertOnlineTracker({ name: characterName, isOnline: false });
+  }
+
+  // BUG (700h): só os monitorados (friends/enemies) eram marcados
+  // offline — o loop acima lê `characters`. Neutro que saía do jogo
+  // ficava com isOnline: true e o firstSeenOnline da primeira vez que
+  // apareceu, pra sempre (com o bot parado ~1 mês, chegou a 700h e
+  // praticamente todo neutro virou "possível bot"). Agora todo tracker
+  // online que não está na lista do mundo vira offline e zera o
+  // firstSeenOnline — quando voltar, a sessão recomeça do zero. Só
+  // roda quando a lista veio com gente (se a API falhar e vier vazia,
+  // não apaga a sessão de ninguém). Mesmo conserto do SPK.
+  if (playersOnline.length > 0) {
+    const now = new Date();
+    await OnlineTracker.updateMany(
+      { name: { $nin: [...onlineNames] }, isOnline: true },
+      { $set: { isOnline: false, firstSeenOnline: null, lastSeenOnline: now } }
+    );
+
+    // Cura única dos firstSeenOnline corrompidos: neutro online agora
+    // pode ter firstSeenOnline de semanas atrás (nunca foi marcado
+    // offline). Como o server save desconecta todo mundo 1x por dia,
+    // nenhuma sessão legítima passa de 24h — firstSeenOnline mais
+    // velho que isso é dado corrompido e recomeça agora. Roda 1x por
+    // boot; depois a varredura acima mantém tudo certo e a flag de
+    // possível bot (12h de sessão contínua) volta a ser confiável.
+    if (!staleTrackersHealed) {
+      staleTrackersHealed = true;
+      try {
+        const healed = await OnlineTracker.updateMany(
+          { isOnline: true, firstSeenOnline: { $lt: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
+          { $set: { firstSeenOnline: now } }
+        );
+        const healedCount = healed && typeof healed.modifiedCount === 'number' ? healed.modifiedCount : 0;
+        console.log(`[TRACKER] Cura de firstSeenOnline: ${healedCount} tracker(s) com sessão velha (>24h) resetado(s) — fim dos tempos absurdos tipo 700h.`);
+      } catch (healErr) {
+        console.error('[TRACKER] Erro na cura dos firstSeenOnline:', healErr.message || healErr);
+      }
+    }
   }
 };
 
@@ -306,58 +401,173 @@ const updateRecentlyOfflineMap = (onlinePlayerNames = new Set()) => {
   previousOnlineNames = new Set(onlinePlayerNames);
 };
 
-const processLevelUps = async (playersOnline = [], friendCharacters = [], teamspeak) => {
-  const friendNames = new Set(friendCharacters.map(({ characterName }) => characterName.toLowerCase()));
+// Uma observação de level (de qualquer fonte) contra o tracker.
+// Dedup first-wins: quem anunciar primeiro grava o tracker e o
+// announcedLevelUps; a outra fonte, vendo o mesmo level depois,
+// não anuncia de novo. Queda de level: pela consulta individual
+// (fonte fresca) atualiza o tracker; pela lista, só atualiza se
+// não houver leitura fresca recente maior (lista defasada não
+// desfaz level-up já anunciado).
+const processLevelObservation = async ({ name, currentLevel, vocation, monitoredType, source, teamspeak }) => {
+  const level = Number(currentLevel);
+  if (!name || !Number.isFinite(level) || level <= 0) return false;
 
-  for (const player of playersOnline) {
-    if (!player.name || !friendNames.has(player.name.toLowerCase())) continue;
+  const tracker = await ensureLevelTracker({ name, level });
+  const previousLevel = Number(tracker?.lastLevel);
+  if (!Number.isFinite(previousLevel)) {
+    await setLevelTrackerLevel({ name, level });
+    return false;
+  }
 
-    const name = player.name;
-    const currentLevel = Number(player.level);
-    const vocation = player.vocation;
-    const monitoredType = 'friend';
-
-    const tracker = await ensureLevelTracker({ name, level: currentLevel });
-    const previousLevel = Number(tracker?.lastLevel);
-    const alreadyAnnouncedLevel = announcedLevelUps.get(name);
-
-    const levelChanged =
-      Number.isFinite(previousLevel) &&
-      Number.isFinite(currentLevel) &&
-      currentLevel !== previousLevel;
-
-    const shouldAnnounce =
-      Number.isFinite(previousLevel) &&
-      Number.isFinite(currentLevel) &&
-      currentLevel > previousLevel &&
-      alreadyAnnouncedLevel !== currentLevel;
-
-    if (levelChanged && teamspeak) {
+  if (level > previousLevel) {
+    if (monitoredType === 'friend' && teamspeak) {
       try {
-        await syncClientLevelGroupByMainCharacter(teamspeak, name, currentLevel);
+        await syncClientLevelGroupByMainCharacter(teamspeak, name, level);
       } catch (error) {
         console.error('[LEVEL GROUP SYNC ERROR]', error.message || error);
       }
     }
 
-    if (shouldAnnounce) {
+    if (announcedLevelUps.get(name) !== level) {
       const message = formatLevelMessage({
         name,
         previousLevel,
-        currentLevel,
+        currentLevel: level,
         vocation,
         monitoredType
       });
-
+      console.log(`[LEVELUP] ${name} ${previousLevel}->${level} via ${source}`);
       console.log(`[LEVEL UP] ${message}`);
       if (teamspeak) {
         await sendMassPrivateMessage(teamspeak, message);
       }
-      announcedLevelUps.set(name, currentLevel);
+      announcedLevelUps.set(name, level);
     }
 
-    await setLevelTrackerLevel({ name, level: currentLevel });
+    await setLevelTrackerLevel({ name, level });
+    return true;
   }
+
+  if (level < previousLevel) {
+    if (source !== 'character API') {
+      const fresh = freshCharacterLevels.get(name.toLowerCase());
+      if (fresh && (Date.now() - fresh.at) < LEVEL_FRESH_WINDOW_MS && fresh.level >= previousLevel) {
+        // Lista online defasada mostrando o level de antes do
+        // level-up já anunciado: ignora, não rebaixa o tracker.
+        return false;
+      }
+    }
+    // Queda real (morte): atualiza tracker e libera re-anúncio
+    // quando recuperar o level.
+    if (monitoredType === 'friend' && teamspeak) {
+      try {
+        await syncClientLevelGroupByMainCharacter(teamspeak, name, level);
+      } catch (error) {
+        console.error('[LEVEL GROUP SYNC ERROR]', error.message || error);
+      }
+    }
+    if (announcedLevelUps.get(name) > level) announcedLevelUps.delete(name);
+    await setLevelTrackerLevel({ name, level });
+    console.log(`[LEVEL] ${name} ${previousLevel}->${level} via ${source} (queda, tracker atualizado)`);
+    return false;
+  }
+
+  return false;
+};
+
+// Caminho de reserva: level pela lista online (defasada ~2min).
+// Cobre quem não foi consultado neste ciclo e qualquer falha da
+// consulta individual — nunca pior que o comportamento anterior.
+const processLevelUpsFromList = async (playersOnline = [], monitoredCharacters = [], teamspeak) => {
+  const typeByName = new Map();
+  for (const c of monitoredCharacters) {
+    if (c.characterName) typeByName.set(c.characterName.toLowerCase(), c.type || 'friend');
+  }
+  for (const player of playersOnline) {
+    if (!player.name) continue;
+    const monitoredType = typeByName.get(player.name.toLowerCase());
+    if (!monitoredType) continue;
+    await processLevelObservation({
+      name: player.name,
+      currentLevel: player.level,
+      vocation: player.vocation,
+      monitoredType,
+      source: 'lista online',
+      teamspeak
+    });
+  }
+};
+
+// Caminho rápido (teste): consulta individual em rodízio gentil
+// dos monitorados (friends+enemies) online agora. Presença vem da
+// lista online; o level vem da busca individual. Sequencial pelo
+// pageLock, no máximo LEVEL_CHECK_MAX_PER_CYCLE por ciclo e sem
+// começar consulta nova depois do teto de tempo do ciclo — a
+// morte do próximo ciclo nunca espera uma fila longa de levels.
+const processLevelUpsFromCharacterApi = async (playersOnline = [], monitoredCharacters = [], teamspeak, cycleStartedAt = Date.now()) => {
+  const onlineByName = new Map();
+  for (const player of playersOnline) {
+    if (player.name) onlineByName.set(player.name.toLowerCase(), player);
+  }
+
+  const seen = new Set();
+  const candidates = [];
+  // Friends primeiro na ordem estável do rodízio, depois enemies.
+  const ordered = [...monitoredCharacters].sort((a, b) => {
+    const rank = (c) => (c.type === 'friend' ? 0 : 1);
+    return rank(a) - rank(b) || String(a.characterName).localeCompare(String(b.characterName));
+  });
+  for (const c of ordered) {
+    if (!c.characterName) continue;
+    const key = c.characterName.toLowerCase();
+    if (seen.has(key) || !onlineByName.has(key)) continue;
+    seen.add(key);
+    candidates.push({ name: onlineByName.get(key).name, type: c.type || 'friend', vocation: onlineByName.get(key).vocation });
+  }
+  if (!candidates.length) return;
+
+  const batchSize = Math.min(LEVEL_CHECK_MAX_PER_CYCLE, candidates.length);
+  const start = levelCheckCursor % candidates.length;
+  let attempted = 0;
+
+  for (let i = 0; i < batchSize; i += 1) {
+    if ((Date.now() - cycleStartedAt) > LEVEL_CHECK_TIME_BUDGET_MS) {
+      // Ciclo já longo (morte/online demoraram): pula o resto do
+      // rodízio neste ciclo pra não atrasar a próxima morte. O
+      // cursor só avança pelo que foi tentado, ninguém é pulado
+      // na rotação. Log no máximo 1x por minuto.
+      if ((Date.now() - levelCheckBudgetLogAt) > 60000) {
+        levelCheckBudgetLogAt = Date.now();
+        console.log('[LEVELUP] Consulta individual pulada neste ciclo (teto de tempo da fastTask) — morte tem prioridade.');
+      }
+      break;
+    }
+
+    const candidate = candidates[(start + i) % candidates.length];
+    attempted += 1;
+
+    let info = null;
+    try {
+      info = await tibiaAPI.getCharacterLevel(candidate.name);
+    } catch (error) {
+      info = null;
+    }
+    // Falha/Cloudflare/char não encontrado: sem anúncio nem erro
+    // fatal — o caminho da lista (logo depois) cobre este char.
+    if (!info) continue;
+
+    freshCharacterLevels.set(candidate.name.toLowerCase(), { level: info.level, at: Date.now() });
+    await processLevelObservation({
+      name: candidate.name,
+      currentLevel: info.level,
+      vocation: info.vocation || candidate.vocation,
+      monitoredType: candidate.type,
+      source: 'character API',
+      teamspeak
+    });
+  }
+
+  levelCheckCursor = (start + attempted) % candidates.length;
 };
 
 const getDeathCacheKey = ({ characterName, time }) => `${characterName}::${time}`;
@@ -550,6 +760,7 @@ export const startTasks = (teamspeak) => {
   const fastTask = cron.schedule('*/5 * * * * *', async () => {
     if (isFastTaskRunning) return;
     isFastTaskRunning = true;
+    const cycleStartedAt = Date.now();
 
     try {
       const enemyCharacters = await Characters.find({ type: 'enemy' });
@@ -574,7 +785,12 @@ export const startTasks = (teamspeak) => {
         console.error('[API] getWorldOnline falhou:', e.message);
       }
 
-      await processLevelUps(playersOnline, friendCharacters, teamspeak);
+      // Level rápido primeiro (consulta individual em rodízio
+      // gentil, friends+enemies online), lista online depois como
+      // reserva. Dedup first-wins entre os dois caminhos.
+      const monitoredCharacters = [...friendCharacters, ...enemyCharacters];
+      await processLevelUpsFromCharacterApi(playersOnline, monitoredCharacters, teamspeak, cycleStartedAt);
+      await processLevelUpsFromList(playersOnline, monitoredCharacters, teamspeak);
     } catch (error) {
       console.error('[CRON] Erro na fastTask:', error);
     } finally {
