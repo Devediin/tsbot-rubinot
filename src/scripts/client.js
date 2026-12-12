@@ -1,18 +1,28 @@
+
+// Tema natalino temporário: desliga sozinho em 2027-01-01 (BRT).
+function temaNatalSaudacao() {
+  const hoje = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
+  return hoje <= '2026-12-31' ? '🎄 Feliz Natal e boas festas! 🎅\n' : '';
+}
+
 export const sendJoinMessage = async (event) => {
   try {
     const client = event.client;
     if (!client) return;
 
-    const link = 'https://spkteam.duckdns.org';
 
     await client.message(
-`👋 Bem-vindo ao servidor!
+`${temaNatalSaudacao()}👋 Bem-vindo ao RubinOT!
 
-📜 Gere sua descrição usando:
-!desc
+📜 Pra colocar sua descrição, mande por PM pra mim:
+!desc NomeDoSeuChar
 
-🌐 Portal:
-${link}`
+Com makers:
+!desc NomeDoChar, Maker1, Maker2
+
+Eu valido seu char no Rubinot e coloco a descrição pra você. Depois peça registro ou visitante a um Leader/Admin.`
     );
 
   } catch (error) {

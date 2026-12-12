@@ -102,7 +102,7 @@ const QUERY_METHODS = [
 ];
 const TARGET_SERVER_NAME = 'RubinOT';
 const TARGET_ENTRY_CHANNEL_NAME = 'RubinOT';
-const WELCOME_DESC = '[b]Bem-vindo ao TS do Rubinot![/b]\n\nEste é o canal de entrada. Pra ver o resto do servidor e entrar nos canais de voz, você precisa ser registrado.\n\nColoque na sua descrição: [b]Main: NomeDoSeuChar[/b]\nDepois peça registro a um Leader ou Admin.';
+const WELCOME_DESC = '[b]Bem-vindo ao TS do Rubinot![/b]\n\nEste é o canal de entrada. Pra ver o resto do servidor e entrar nos canais de voz, você precisa ser registrado.\n\nMande por PM pro RubinotBot: [b]!desc NomeDoSeuChar[/b] (com makers: [b]!desc NomeDoChar, Maker1, Maker2[/b]). O bot valida no Rubinot e coloca a descrição pra você.\n\nDepois peça registro ou visitante a um Leader ou Admin.';
 
 const MODIFY_SUFFIXES = [
   'modify_name', 'modify_welcomemessage', 'modify_maxclients',

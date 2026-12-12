@@ -1,11 +1,11 @@
 // description-checker.js (Rubinot) — cobra descrição de quem está sem ela.
 //
-// REGRA: registro só sai quando o membro manda a descrição pra algum
-// admin. Quem está no TS3 sem descrição (na prática, quem ainda não
-// se registrou) recebe um poke + uma PM explicando como colocar a
-// descrição, e se continuar sem descrição depois de KICK_AFTER_MINUTES
-// é kickado do servidor. Ao voltar sem descrição, o ciclo recomeça
-// (aviso de novo, kick de novo).
+// REGRA: quem está no TS3 sem descrição (na prática, quem ainda não
+// se registrou) recebe um poke + uma PM ensinando o !desc pelo bot
+// (guest não tem poder de colocar a própria descrição), e se
+// continuar sem descrição depois de KICK_AFTER_MINUTES é kickado do
+// servidor. Ao voltar sem descrição, o ciclo recomeça (aviso de
+// novo, kick de novo).
 //
 // O grupo "Sem Descricao" é o marcador: o bot coloca nele quem está
 // sem descrição e tira quando a pessoa coloca. O grupo em si não dá
@@ -34,16 +34,17 @@ const NO_DESC_GROUP_NAME = 'Sem Descricao';
 // por nome no cache do TS3 — se algum não existir, não isenta ninguém.
 const STAFF_GROUP_NAMES = ['Server Admin', 'Admin', 'Leader', 'Bot Admin', 'Bot Moderator', ''];
 
-const POKE_MSG = '⚠️ Sem descrição! Coloque o nome do seu char na descrição ou você será kickado em 15 min.';
+const POKE_MSG = '⚠️ Sem descrição! Mande !desc NomeDoChar por PM pro bot ou kick em 15 min.';
 const PM_MSG = `⚠️ Você está sem descrição no TS3!
 
-Pra continuar no servidor, coloque o nome do seu char na descrição:
-• Clique com o botão direito no SEU nome na lista
-• "Definir descrição" (Set Description)
-• Escreva o nome do seu personagem no Rubinot
+Pra continuar no servidor, mande por PM pra mim (RubinotBot):
+• !desc NomeDoSeuChar
+• Com makers: !desc NomeDoChar, Maker1, Maker2
 
-Sem descrição você será kickado em 15 minutos. Depois de colocar a descrição, peça registro a um Leader ou Admin.`;
-const KICK_REASON = 'Sem descrição no TS3 — coloque o nome do seu char na descrição e entre de novo.';
+Eu valido seu char no Rubinot e coloco a descrição pra você — guest não tem poder de colocar a própria descrição.
+
+Sem descrição você será kickado em 15 minutos. Depois do !desc, peça registro ou visitante a um Leader ou Admin.`;
+const KICK_REASON = 'Sem descrição no TS3 — entre de novo e mande !desc NomeDoChar por PM pro bot.';
 
 let checkerStarted = false;
 let noDescSgid = null;

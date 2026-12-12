@@ -1,12 +1,13 @@
 import { COMMANDS_MAP } from './constants';
+import { saudacaoNatal } from './tema.js';
 
 export const formatHelpMessage = (dbUserGroups = []) => {
 
   let response = `
 [b]⚔️ RUBINOT - COMANDOS ⚔️[/b]
-
+` + saudacaoNatal() + `
 [b]📌 PÚBLICOS[/b]
-!desc - Como colocar o nome do char na descrição
+!desc <nome> - Bot coloca sua descrição. Ex: !desc Edililn, Maker1 (por PM)
 !share [level|nome] - Mostra range e amigos no share
 !loot <log> - Divide loot da hunt
 !hunt <nome> - Salva o último loot como hunt
@@ -19,11 +20,12 @@ export const formatHelpMessage = (dbUserGroups = []) => {
 [b]📢 CANAIS DE INFORMAÇÃO[/b]
 Daily Info - Boosted do dia, online, notícias e versão
 Bazaar - Leilões do Infernum encerrando em breve
-Top Players - Top 25 do Infernum por experiência
+Top Players - Top 10 por vocação do Infernum por experiência
 Status dos Mundos - Online, tipo PvP e locked de cada mundo
 
 [b]👤 REGISTRO E VISITANTE[/b]
-Membro (Registrado ou staff): coloque [b]Main: NomeDoChar[/b] e, se tiver, [b]Makers: Nome1, Nome2[/b] na descrição. O bot adiciona esses chars aos Friends sozinho.
+Sem descrição? Mande por PM pro bot: [b]!desc NomeDoChar[/b] (com makers: [b]!desc NomeDoChar, Maker1, Maker2[/b]). O bot valida no Rubinot e coloca a descrição pra você.
+Membro (Registrado ou staff): descrição no formato [b]Main: NomeDoChar[/b] e, se tiver, [b]Makers: Nome1, Nome2[/b] — pelo !desc ou manual. O bot adiciona esses chars aos Friends sozinho.
 Visitante: acesso temporário por 24h, sem ver Friends/Enemys/Neutrals e sem entrar na lista. Pra renovar, um admin tira e recoloca o grupo Visitante (o prazo recomeça).
 
 

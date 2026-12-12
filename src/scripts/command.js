@@ -12,9 +12,23 @@ import { findItemByName, getItemPrice } from '../api/data/tibiaMarket';
 import { checkCooldown } from '../utils/cooldown';
 import { getGroupId } from '../utils/ts3-resolver';
 import { formatGuildMessage } from './rubinot-extras.js';
+import { createDescHandler } from './desc-command.js';
 import TibiaAPI from '../api/tibia/index.js';
 
 const tibiaAPI = new TibiaAPI();
+
+// !desc pelo bot (sem portal): guest não tem poder de colocar a
+// própria descrição, então o bot valida no Rubinot e coloca.
+const handleDescCommand = createDescHandler({
+  validateCharacter: async (name) => {
+    if (typeof tibiaAPI.getCharacterValidation === 'function') {
+      return tibiaAPI.getCharacterValidation(name);
+    }
+    return tibiaAPI.getCharacterInformation(name);
+  },
+  getGroupId,
+  worldName: process.env.WORLD_NAME || 'Infernum',
+});
 
 if (!global.currentFocus) {
   global.currentFocus = null;
@@ -80,7 +94,7 @@ const getVocEmoji = (vocation = '') => {
 };
 
 export const proceesCommand = async (event = {}, teamspeak) => {
-  const { msg, invoker } = event;
+  const { msg, invoker, targetmode } = event;
   const { propcache } = invoker;
 
   const { cid, client_nickname, client_servergroups } = propcache;
@@ -152,16 +166,17 @@ ${killers.map(k => `• ${k}`).join('\n')}`
       );
     }
 
-    /* DESC */
-    if (command === '!desc') {
-      return invoker.message(
-`📜 Para se registrar no Rubinot, coloque o nome do seu char na descrição:
-• Clique com o botão direito no SEU nome na lista
-• "Definir descrição" (Set Description)
-• Escreva: Main: NomeDoChar
-
-Exemplo: Main: Edililn`
-      );
+    /* DESC (pelo bot, sem portal) */
+    if (command.toLowerCase() === '!desc') {
+      const rawInput = String(msg || '').trim().replace(/^!desc\b/i, '').trim();
+      return handleDescCommand({
+        teamspeak,
+        invoker,
+        propcache,
+        parsedServerGroups,
+        rawInput,
+        targetmode,
+      });
     }
 
     /* SHARE */

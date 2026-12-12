@@ -285,6 +285,30 @@ export default class TibiaAPI {
   }
 
   /* -------------------------------------
+     VALIDAÇÃO LEVE DE PERSONAGEM (!desc)
+     Só a busca individual, sem mortes junto: existe, level,
+     vocação e mundo CRU da API (sem fallback pro mundo do bot,
+     pra quem chama distinguir "outro mundo" de "sem mundo").
+     Joga exceção em falha de API — quem chama trata como
+     temporário e não altera nada.
+     ------------------------------------- */
+  async getCharacterValidation(characterName) {
+    const encodedName = encodeURIComponent(characterName);
+    const data = await this.requestApi(`/api/characters/search?name=${encodedName}`);
+    const player = (data && data.player) || {};
+    const level = Number(player.level);
+    const vocation = String(player.vocation || '').trim();
+    return {
+      exists: Boolean(player.name || level > 0) && level > 0
+        && vocation !== '' && vocation.toLowerCase() !== 'none',
+      name: player.name || characterName,
+      level: Number.isFinite(level) ? level : 0,
+      vocation,
+      world: String(player.world || player.worldName || '').trim(),
+    };
+  }
+
+  /* -------------------------------------
      BUSCA DE PERSONAGEM
      ------------------------------------- */
   async getCharacterInformation(characterName) {

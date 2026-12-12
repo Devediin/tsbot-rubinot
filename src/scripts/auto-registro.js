@@ -57,6 +57,7 @@ let mongoUnavailableLogged = false;
 let lastQueryStartedAt = 0;
 let queryChain = Promise.resolve();
 let protectChain = Promise.resolve();
+const protectErrorLogged = new Set();
 
 // cldbid|descrição|char -> { status: 'invalid'|'error', at }
 // Typo não repete API nem PM enquanto a descrição não mudar.
@@ -234,15 +235,31 @@ export function protectListChannels(teamspeak) {
       if (subscribe !== LIST_CHANNEL_SUBSCRIBE_POWER) {
         editParams.channel_needed_subscribe_power = LIST_CHANNEL_SUBSCRIBE_POWER;
       }
-      if (join !== LIST_CHANNEL_JOIN_POWER) {
+      // Spacer não aceita join power (invalid parameter) e ninguém
+      // entra num spacer mesmo: só subscribe protege a página.
+      const isSpacer = /^\[(c|l|r)spacer\]/i.test(name.trim());
+      if (!isSpacer && join !== LIST_CHANNEL_JOIN_POWER) {
         editParams.channel_needed_join_power = LIST_CHANNEL_JOIN_POWER;
       }
       if (Object.keys(editParams).length > 0) {
         try {
           await query(() => teamspeak.channelEdit(cid, editParams));
-          console.log('[AUTO-REGISTRO] Canal de lista "' + name + '" protegido (subscribe ' + LIST_CHANNEL_SUBSCRIBE_POWER + ', join ' + LIST_CHANNEL_JOIN_POWER + ').');
+          console.log('[AUTO-REGISTRO] Canal de lista "' + name + '" protegido (subscribe ' + LIST_CHANNEL_SUBSCRIBE_POWER + (isSpacer ? ', spacer' : ', join ' + LIST_CHANNEL_JOIN_POWER) + ').');
         } catch (error) {
-          console.error('[AUTO-REGISTRO] Erro protegendo canal "' + name + '":', error.message || error);
+          // Se o servidor recusar o pacote, tenta só o subscribe,
+          // que é o que esconde a lista do Visitante.
+          let recovered = false;
+          if (editParams.channel_needed_subscribe_power !== undefined && editParams.channel_needed_join_power !== undefined) {
+            try {
+              await query(() => teamspeak.channelEdit(cid, { channel_needed_subscribe_power: LIST_CHANNEL_SUBSCRIBE_POWER }));
+              recovered = true;
+              console.log('[AUTO-REGISTRO] Canal de lista "' + name + '" protegido só no subscribe ' + LIST_CHANNEL_SUBSCRIBE_POWER + ' (servidor recusou join power).');
+            } catch (_) {}
+          }
+          if (!recovered && !protectErrorLogged.has(cid)) {
+            protectErrorLogged.add(cid);
+            console.error('[AUTO-REGISTRO] Erro protegendo canal "' + name + '":', error.message || error);
+          }
         }
       }
     }
@@ -506,7 +523,7 @@ async function processAutoAdd(teamspeak, groups, onlineClients) {
       await pmBotAdmins(
         onlineClients,
         botAdminSgid,
-        '✅ Auto-registro: [b]' + client.nickname + '[/b] adicionou aos Friends pela descrição: [b]' + added.join(', ') + '[/b].'
+        '✅ Auto-registro: [b]' + added.join(', ') + '[/b] adicionado aos Friends pela descrição de [b]' + client.nickname + '[/b].'
       );
     }
     if (conflicts.length > 0) {
