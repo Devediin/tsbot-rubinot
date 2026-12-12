@@ -6,6 +6,7 @@ import { proceesCommand } from '../scripts/command';
 import { sendJoinMessage } from '../scripts/client';
 import { loadTS3Cache } from '../utils/ts3-resolver';
 import { startDescriptionChecker } from '../scripts/description-checker';
+import { startAutoRegistro } from './auto-registro.js';
 import { startRubinotExtras } from './rubinot-extras.js';
 import { startHeartbeat } from '../utils/heartbeat';
 
@@ -65,6 +66,7 @@ export default async (props = {}) => {
 
         startTasks(teamspeak);
         startDescriptionChecker(teamspeak);
+        startAutoRegistro(teamspeak);
         startRubinotExtras(teamspeak);
         startHeartbeat();
 

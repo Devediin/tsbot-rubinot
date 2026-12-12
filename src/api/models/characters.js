@@ -21,6 +21,17 @@ const characterSchema = new mongoose.Schema({
     type: Boolean,
     default: false,
   },
+  // Origem do cadastro (ex: 'auto-registro-descricao'). Registros
+  // antigos/manuais ficam null — o campo é só auditoria.
+  source: {
+    type: String,
+    default: null,
+  },
+  // cldbid do cliente TS3 cuja descrição originou o auto-registro.
+  sourceTsCldbid: {
+    type: Number,
+    default: null,
+  },
 });
 
 const Characters = mongoose.model('Characters', characterSchema, 'characters');

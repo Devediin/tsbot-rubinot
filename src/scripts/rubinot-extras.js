@@ -1,14 +1,19 @@
-// rubinot-extras.js — Daily Info + Bazaar (canais) e alertas de
-// notícia nova, versão nova, ban e transfer de monitorado.
+// rubinot-extras.js — Daily Info + Bazaar + Top Players + Status
+// dos Mundos (canais) e alertas de notícia nova, versão nova, ban
+// e transfer de monitorado.
 //
 // Desenho (pedido do Edson): informação estática mora em CANAL
-// (Daily Info, Bazaar), evento vira ALERTA (poke + PM), e comando
+// (Daily Info, Bazaar, Top Players, Status dos Mundos), evento
+// vira ALERTA (poke + PM), e comando
 // só pra consulta (!guild, em command.js). Nada de !boosted/!daily/
 // !bazaar — ninguém precisa ficar dando comando pra ver boosted.
 //
 // Ciclo: a cada 10 min (polling moderado — o robots.txt do site
 // bloqueia /api/ pra crawlers), chamadas sequenciais reusando o
-// requestApi/pageLock que já existe. Primeira rodada ~15s depois
+// requestApi/pageLock que já existe. Status dos Mundos entra em
+// todo ciclo (1 req /api/worlds); Top Players só a cada 30 min
+// (1 req /api/highscores filtrada — ranking muda devagar e a
+// página é grande, até 1000 jogadores). Primeira rodada ~15s depois
 // do boot (canais populados já nela; o baseline de alerta não
 // segura os canais). Todo dia há uma rodada extra às 10:02
 // (America/Sao_Paulo), logo depois do server save das 10:00, com
@@ -44,6 +49,18 @@ const MAX_SEEN_KEYS = 300;
 const MAX_NEWS_ALERTS_PER_CYCLE = 3;
 const BAZAAR_CHANNEL_NAME = '[cspacer]Bazaar';
 const BAZAAR_TOP_PER_VOCATION = 10;
+const TOP_PLAYERS_CHANNEL_NAME = '[cspacer]Top Players';
+const WORLDS_CHANNEL_NAME = '[cspacer]Status dos Mundos';
+const TOP_PLAYERS_LIMIT = 25;
+// Highscores muda devagar e a página filtrada vem com até 1000
+// jogadores: buscar a cada 30 min (1 ciclo sim, 2 não) é o
+// suficiente pro canal e poupa a API. Em erro, tenta de novo já
+// no ciclo seguinte (o relógio só anda em sucesso).
+const TOP_PLAYERS_FETCH_INTERVAL_MS = 1800000; // 30 min
+// Proteção dos canais de informação (padrão SPK): membro vê
+// (subscribe 10), ninguém entra (join 99).
+const INFO_CHANNEL_SUBSCRIBE_POWER = 10;
+const INFO_CHANNEL_JOIN_POWER = 99;
 
 let started = false;
 let cycleRunning = false;
@@ -62,6 +79,21 @@ let lastDailyInfoDescription = null;
 let dailyInfoStaleLogged = false;
 let lastSuccessfulBazaarDescription = null;
 let bazaarErrorLogged = false;
+const topPlayersChannelState = {
+  createAttempted: false,
+  missingLogged: false,
+  anchorMissingLogged: false,
+  lastSuccessfulDescription: null,
+  errorLogged: false,
+};
+let lastTopPlayersFetchAt = 0;
+const worldsChannelState = {
+  createAttempted: false,
+  missingLogged: false,
+  anchorMissingLogged: false,
+  lastSuccessfulDescription: null,
+  errorLogged: false,
+};
 const lastDescriptionByCid = new Map();
 
 /* ---------------- helpers ---------------- */
@@ -788,6 +820,407 @@ const updateBazaarChannel = async (teamspeak, bazaarResult) => {
   return !bazaarApiError;
 };
 
+/* ---------------- Top Players + Status dos Mundos ---------------- */
+
+// Posição pedida: Daily Info → Bazaar → Top Players → Status dos
+// Mundos. Cada canal novo ancora no de cima (channel_order = cid
+// do canal de cima, cpid = pai dele), conferido a cada ciclo —
+// mesmo padrão do Bazaar, sem mexer no código dele. Se a âncora
+// principal não existir, cai pra anterior da fila; sem nenhuma,
+// o canal fica onde está e o log avisa 1x.
+const ensureInfoChannel = async (teamspeak, options) => {
+  const {
+    needle,
+    channelName,
+    label,
+    description,
+    anchorNeedles,
+    anchorLabel,
+    state,
+  } = options;
+
+  const channels = await teamspeak.channelList();
+  let anchorChannel = null;
+  for (const anchorNeedle of anchorNeedles) {
+    anchorChannel = findChannelInList(channels, anchorNeedle);
+    if (anchorChannel) break;
+  }
+  const anchorCid = anchorChannel ? getChannelCid(anchorChannel) : 0;
+  const anchorPid = anchorChannel ? getChannelPid(anchorChannel) : 0;
+  if (!anchorCid && !state.anchorMissingLogged) {
+    state.anchorMissingLogged = true;
+    console.log(`[EXTRAS] Canal âncora (${anchorLabel}) não encontrado — ${label} fica onde está (sem âncora pra posicionar).`);
+  }
+  if (anchorCid) state.anchorMissingLogged = false;
+
+  let channel = findChannelInList(channels, needle);
+
+  if (!channel) {
+    // Cria 1x por boot, já na posição certa e com a proteção dos
+    // canais de informação (subscribe 10 + join 99). Se falhar
+    // (permissão), loga e só tenta de novo no próximo restart.
+    if (state.createAttempted) {
+      if (!state.missingLogged) {
+        state.missingLogged = true;
+        console.log(`[EXTRAS] Canal ${label} não encontrado e criação já tentada neste boot — pulando até o próximo restart.`);
+      }
+      return false;
+    }
+    state.createAttempted = true;
+    try {
+      await teamspeak.channelCreate(channelName, {
+        channel_flag_permanent: 1,
+        channel_maxclients: 0,
+        channel_flag_maxclients_unlimited: 0,
+        channel_needed_subscribe_power: INFO_CHANNEL_SUBSCRIBE_POWER,
+        channel_needed_join_power: INFO_CHANNEL_JOIN_POWER,
+        channel_description: description,
+        ...(anchorCid ? { cpid: anchorPid, channel_order: anchorCid } : {}),
+      });
+      console.log('[EXTRAS] Canal ' + label + ' criado: ' + channelName + (anchorCid ? ' (logo abaixo do ' + anchorLabel + ')' : ''));
+      channel = await findChannelByName(teamspeak, needle);
+      if (channel && getChannelCid(channel)) {
+        lastDescriptionByCid.set(String(getChannelCid(channel)), description);
+      }
+      return true;
+    } catch (error) {
+      console.error(`[EXTRAS] Não consegui criar o canal ${label}:`, error.message || error);
+      return false;
+    }
+  }
+
+  state.missingLogged = false;
+
+  const cid = getChannelCid(channel);
+  if (!cid) return false;
+  const editParams = {};
+  if (lastDescriptionByCid.get(String(cid)) !== description) {
+    editParams.channel_description = description;
+  }
+  const needsMove = anchorCid > 0 && (getChannelOrder(channel) !== anchorCid || getChannelPid(channel) !== anchorPid);
+  if (needsMove) {
+    editParams.channel_order = anchorCid;
+    editParams.cpid = anchorPid;
+  }
+  // Proteção: só corrige se o TS3 expôs os valores atuais e eles
+  // estão diferentes — sem leitura confiável, não edita no escuro
+  // a cada ciclo. Canal criado pelo bot já nasce certo.
+  const propcache = channel.propcache || {};
+  const currentSubscribe = Number(propcache.channel_needed_subscribe_power);
+  const currentJoin = Number(propcache.channel_needed_join_power);
+  if (Number.isFinite(currentSubscribe) && currentSubscribe !== INFO_CHANNEL_SUBSCRIBE_POWER) {
+    editParams.channel_needed_subscribe_power = INFO_CHANNEL_SUBSCRIBE_POWER;
+  }
+  if (Number.isFinite(currentJoin) && currentJoin !== INFO_CHANNEL_JOIN_POWER) {
+    editParams.channel_needed_join_power = INFO_CHANNEL_JOIN_POWER;
+  }
+  if (Object.keys(editParams).length > 0) {
+    await teamspeak.channelEdit(cid, editParams);
+    if (editParams.channel_description) lastDescriptionByCid.set(String(cid), description);
+    if (needsMove) console.log(`[EXTRAS] Canal ${label} movido pra logo abaixo do ${anchorLabel}.`);
+    if (editParams.channel_needed_subscribe_power !== undefined || editParams.channel_needed_join_power !== undefined) {
+      console.log(`[EXTRAS] Canal ${label}: proteção ajustada (subscribe ${INFO_CHANNEL_SUBSCRIBE_POWER}, join ${INFO_CHANNEL_JOIN_POWER}).`);
+    }
+  }
+  return true;
+};
+
+// Vocação do highscores vem NUMÉRICA. Promovidas confirmadas em
+// 2026-12-12 cruzando o top do Infernum com /api/characters/search
+// (level idêntico nos dois): 5 Dylanz Betstorm = Master Sorcerer,
+// 6 Luizin Tankaizi = Elder Druid (mesma vocação do Edililn),
+// 7 Cai Ling = Royal Paladin, 8 Inabalavel Pzk = Elite Knight,
+// 10 Ex Hetero = Exalted Monk. As não-promovidas (0-4, 9) seguem
+// o padrão TFS e praticamente não aparecem num top 25 de level
+// 1000+; número desconhecido vira "Vocação N", nunca chute.
+const HIGHSCORE_VOCATION_NAMES = {
+  0: 'None',
+  1: 'Sorcerer',
+  2: 'Druid',
+  3: 'Paladin',
+  4: 'Knight',
+  5: 'Master Sorcerer',
+  6: 'Elder Druid',
+  7: 'Royal Paladin',
+  8: 'Elite Knight',
+  9: 'Monk',
+  10: 'Exalted Monk',
+};
+
+const highscoreVocationName = (vocation) => {
+  if (typeof vocation === 'string' && vocation.trim() && !/^\d+$/.test(vocation.trim())) {
+    return sanitize(vocation);
+  }
+  const num = Number(vocation);
+  if (Number.isFinite(num) && HIGHSCORE_VOCATION_NAMES[num]) {
+    return HIGHSCORE_VOCATION_NAMES[num];
+  }
+  return vocation === undefined || vocation === null || vocation === ''
+    ? 'Sem vocação'
+    : 'Vocação ' + sanitize(vocation);
+};
+
+const buildTopPlayersDescription = (highscoresResult = {}, monitoredMap = null) => {
+  const result = highscoresResult || {};
+  const list = (result.data && result.data.highscores && result.data.highscores.highscore_list) || [];
+  const received = Array.isArray(list) ? list.length : 0;
+  // Defesa: se o filtro de mundo falhar um dia, mostra só quem é
+  // do mundo do bot e avisa no canal que o escopo é parcial —
+  // nunca apresenta ranking global como se fosse do Infernum.
+  const worldPlayers = (Array.isArray(list) ? list : [])
+    .filter((player) => player && player.name
+      && String(player.world || WORLD).toLowerCase() === WORLD.toLowerCase())
+    .sort((a, b) => (Number(a.rank) || 0) - (Number(b.rank) || 0));
+  const shownPlayers = worldPlayers.slice(0, TOP_PLAYERS_LIMIT);
+  const scopePartial = received > 0 && worldPlayers.length < received;
+
+  let description = `[b]🏆 TOP PLAYERS — ${WORLD}[/b]\n`;
+  description += '━━━━━━━━━━━━━━━━━━\n';
+  description += `Top ${TOP_PLAYERS_LIMIT} do ${WORLD} por experiência (highscores do Rubinot):\n\n`;
+
+  if (result.error) {
+    description += 'Não consegui consultar o ranking agora. Tento de novo no próximo ciclo.\n';
+    description += '\nAtualiza a cada 30 min.';
+    return {
+      description,
+      received: 0,
+      shown: 0,
+      friends: 0,
+      enemies: 0,
+      scopePartial: false,
+      worldId: result.worldId || null,
+    };
+  }
+
+  if (shownPlayers.length === 0) {
+    description += `Nenhum jogador do ${WORLD} no ranking consultado agora.\n`;
+    description += '\nAtualiza a cada 30 min.';
+    return {
+      description,
+      received,
+      shown: 0,
+      friends: 0,
+      enemies: 0,
+      scopePartial,
+      worldId: result.worldId || null,
+    };
+  }
+
+  const medals = { 1: '🥇', 2: '🥈', 3: '🥉' };
+  let friends = 0;
+  let enemies = 0;
+  for (const player of shownPlayers) {
+    const rank = Number(player.rank) || 0;
+    const monitored = monitoredMap ? monitoredMap.get(String(player.name).toLowerCase()) : null;
+    let marker = '';
+    if (monitored && monitored.type === 'friend') {
+      marker = ' 💚';
+      friends += 1;
+    } else if (monitored && monitored.type === 'enemy') {
+      marker = ' ⚔️';
+      enemies += 1;
+    }
+    const rankLabel = medals[rank] ? medals[rank] + ' ' + rank : String(rank);
+    const levelLabel = Number(player.level) > 0 ? 'lvl ' + formatNumberBR(player.level) : 'lvl —';
+    description += `${rankLabel}. [b]${sanitize(player.name)}[/b]${marker} — ${levelLabel} ${highscoreVocationName(player.vocation)} — exp ${formatNumberBR(player.value)}\n`;
+  }
+
+  if (friends > 0 || enemies > 0) {
+    description += '\n💚 friend monitorado • ⚔️ enemy monitorado\n';
+  } else if (monitoredMap) {
+    description += `\nNenhum friend/enemy monitorado no top ${TOP_PLAYERS_LIMIT} agora.\n`;
+  }
+  if (scopePartial) {
+    description += `\n⚠️ Filtro de mundo não confirmado nesta rodada: mostrando os ${shownPlayers.length} do ${WORLD} encontrados no ranking consultado.\n`;
+  }
+  description += '\nAtualiza a cada 30 min.';
+  return {
+    description,
+    received,
+    shown: shownPlayers.length,
+    friends,
+    enemies,
+    scopePartial,
+    worldId: result.worldId || null,
+  };
+};
+
+// result null = ciclo sem busca (gate de 30 min): só garante
+// canal/posição/proteção com a última descrição boa, sem gastar
+// requisição. Erro de API preserva a última boa; sem nenhuma,
+// o canal nasce com o aviso honesto (descrição nunca vazia).
+const updateTopPlayersChannel = async (teamspeak, highscoresResult, monitoredMap = null) => {
+  try {
+    let description = topPlayersChannelState.lastSuccessfulDescription;
+    let fetchedOk = false;
+
+    if (highscoresResult) {
+      const built = buildTopPlayersDescription(highscoresResult, monitoredMap);
+      if (highscoresResult.error) {
+        if (!description) description = built.description;
+        if (!topPlayersChannelState.errorLogged) {
+          topPlayersChannelState.errorLogged = true;
+          console.log(topPlayersChannelState.lastSuccessfulDescription
+            ? '[EXTRAS] Top Players: API sem resposta; mantendo a última descrição até a próxima tentativa.'
+            : '[EXTRAS] Top Players: erro consultando a API; canal mostra aviso e tenta no próximo ciclo.');
+        }
+      } else {
+        description = built.description;
+        fetchedOk = true;
+        topPlayersChannelState.errorLogged = false;
+        console.log(`[EXTRAS] Top Players: ${built.shown} exibidos do ${WORLD} (${built.received} recebidos, filtro world=${built.worldId || 'sem filtro'}${built.scopePartial ? ', escopo parcial' : ''}; ${built.friends} friend(s), ${built.enemies} enemy(s) no top).`);
+      }
+    }
+
+    if (!description) {
+      description = buildTopPlayersDescription({ error: true }).description;
+    }
+
+    const ensured = await ensureInfoChannel(teamspeak, {
+      needle: 'top players',
+      channelName: TOP_PLAYERS_CHANNEL_NAME,
+      label: 'Top Players',
+      description,
+      anchorNeedles: ['bazaar', 'daily info'],
+      anchorLabel: 'Bazaar',
+      state: topPlayersChannelState,
+    });
+    if (ensured && fetchedOk) {
+      topPlayersChannelState.lastSuccessfulDescription = description;
+    }
+    return ensured && !Boolean(highscoresResult && highscoresResult.error);
+  } catch (error) {
+    console.error('[EXTRAS] Erro atualizando o canal Top Players:', error.message || error);
+    return false;
+  }
+};
+
+const formatRecordDateLabel = (value) => {
+  const m = parseDateValue(value);
+  if (!m) return '';
+  return new Intl.DateTimeFormat('pt-BR', {
+    timeZone: SERVER_SAVE_TIME_ZONE,
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).format(m.toDate());
+};
+
+const buildWorldsDescription = (worldsResult = {}) => {
+  const result = worldsResult || {};
+  const worlds = (Array.isArray(result.worlds) ? result.worlds : [])
+    .filter((world) => world && world.name)
+    .sort((a, b) => (Number(b.playersOnline) || 0) - (Number(a.playersOnline) || 0));
+  const totalOnline = Number(result.totalOnline) || worlds.reduce(
+    (sum, world) => sum + (Number(world.playersOnline) || 0),
+    0
+  );
+  const overallRecord = Number(result.overallRecord) || 0;
+  const recordDateLabel = formatRecordDateLabel(result.overallRecordTime);
+  const ownWorldIndex = worlds.findIndex(
+    (world) => String(world.name).toLowerCase() === WORLD.toLowerCase()
+  );
+  const ownWorld = ownWorldIndex >= 0 ? worlds[ownWorldIndex] : null;
+
+  let description = '[b]🌎 STATUS DOS MUNDOS — RUBINOT[/b]\n';
+  description += '━━━━━━━━━━━━━━━━━━\n';
+
+  if (result.error) {
+    description += 'Não consegui consultar os mundos agora. Tento de novo no próximo ciclo.\n';
+    description += '\nAtualiza a cada 10 min.';
+    return {
+      description,
+      worlds: 0,
+      totalOnline: 0,
+      ownWorldOnline: null,
+      ownWorldLocked: null,
+    };
+  }
+
+  if (worlds.length === 0) {
+    description += 'Nenhum mundo retornado pela API agora.\n';
+    description += '\nAtualiza a cada 10 min.';
+    return {
+      description,
+      worlds: 0,
+      totalOnline: 0,
+      ownWorldOnline: null,
+      ownWorldLocked: null,
+    };
+  }
+
+  description += `👥 Total online: [b]${formatNumberBR(totalOnline)}[/b]`;
+  if (overallRecord > 0) {
+    description += ` • 🏆 Recorde geral: [b]${formatNumberBR(overallRecord)}[/b]`;
+    if (recordDateLabel) description += ` (${recordDateLabel})`;
+  }
+  description += '\n';
+  if (ownWorld) {
+    description += `⭐ [b]${sanitize(ownWorld.name)}[/b]: [b]${formatNumberBR(ownWorld.playersOnline)}[/b] online — ${ownWorldIndex + 1}º de ${worlds.length} mundos\n`;
+  }
+  description += '\n';
+
+  for (const world of worlds) {
+    const isOwnWorld = String(world.name).toLowerCase() === WORLD.toLowerCase();
+    const pvpLabel = sanitize(world.pvpTypeLabel || world.pvpType || '');
+    const lockedLabel = world.locked ? '🔒 locked' : '🔓 aberto';
+    const nameLabel = isOwnWorld ? `⭐ [b]${sanitize(world.name)}[/b]` : `[b]${sanitize(world.name)}[/b]`;
+    description += `• ${nameLabel} — ${formatNumberBR(world.playersOnline)} online${pvpLabel ? ' — ' + pvpLabel : ''} — ${lockedLabel}\n`;
+  }
+
+  description += '\nAtualiza a cada 10 min.';
+  return {
+    description,
+    worlds: worlds.length,
+    totalOnline,
+    ownWorldOnline: ownWorld ? Number(ownWorld.playersOnline) || 0 : null,
+    ownWorldLocked: ownWorld ? Boolean(ownWorld.locked) : null,
+  };
+};
+
+const updateWorldsChannel = async (teamspeak, worldsResult) => {
+  try {
+    const built = buildWorldsDescription(worldsResult);
+    let description = built.description;
+    const apiError = Boolean(worldsResult && worldsResult.error);
+
+    if (apiError) {
+      if (worldsChannelState.lastSuccessfulDescription) {
+        description = worldsChannelState.lastSuccessfulDescription;
+      }
+      if (!worldsChannelState.errorLogged) {
+        worldsChannelState.errorLogged = true;
+        console.log(worldsChannelState.lastSuccessfulDescription
+          ? '[EXTRAS] Status dos Mundos: API sem resposta; mantendo a última descrição até a próxima tentativa.'
+          : '[EXTRAS] Status dos Mundos: erro consultando a API; canal mostra aviso e tenta no próximo ciclo.');
+      }
+    } else {
+      worldsChannelState.errorLogged = false;
+      const ownLabel = built.ownWorldOnline === null
+        ? `${WORLD} não veio na lista`
+        : `${WORLD} ${formatNumberBR(built.ownWorldOnline)} online (${built.ownWorldLocked ? 'locked' : 'aberto'})`;
+      console.log(`[EXTRAS] Status dos Mundos: ${built.worlds} mundos, total online ${formatNumberBR(built.totalOnline)}, ${ownLabel}.`);
+    }
+
+    const ensured = await ensureInfoChannel(teamspeak, {
+      needle: 'status dos mundos',
+      channelName: WORLDS_CHANNEL_NAME,
+      label: 'Status dos Mundos',
+      description,
+      anchorNeedles: ['top players', 'bazaar', 'daily info'],
+      anchorLabel: 'Top Players',
+      state: worldsChannelState,
+    });
+    if (ensured && !apiError) {
+      worldsChannelState.lastSuccessfulDescription = description;
+    }
+    return ensured && !apiError;
+  } catch (error) {
+    console.error('[EXTRAS] Erro atualizando o canal Status dos Mundos:', error.message || error);
+    return false;
+  }
+};
+
 /* ---------------- alertas ---------------- */
 
 const sendAlert = async (teamspeak, poke, pm) => {
@@ -873,6 +1306,20 @@ const getMonitoredMap = async () => {
     if (char.characterName) map.set(char.characterName.toLowerCase(), char);
   }
   return map;
+};
+
+// Pro destaque no Top Players: sem Mongo conectado, devolve null
+// (desconhecido) em vez de esperar o buffer do mongoose ou fingir
+// que ninguém é monitorado. Erro de leitura também vira null —
+// o canal sai sem destaque naquele ciclo, sem travar o resto.
+const getMonitoredMapSafe = async () => {
+  if (!mongoose.connection || mongoose.connection.readyState !== 1) return null;
+  try {
+    return await getMonitoredMap();
+  } catch (error) {
+    console.error('[EXTRAS] Erro lendo monitorados pro Top Players:', error.message || error);
+    return null;
+  }
 };
 
 const itemCharName = (item) => {
@@ -1033,17 +1480,38 @@ const runExtrasCycle = async (teamspeak, reason = 'normal') => {
     const news = await tibiaAPI.getNews();
     const changelog = await tibiaAPI.getChangelog();
     const bazaar = await tibiaAPI.getBazaar();
+    const worlds = await tibiaAPI.getWorlds();
+    // Top Players: 1 busca a cada 30 min (primeira rodada busca).
+    // Nos ciclos sem busca, highscores fica null e o canal só tem
+    // posição/proteção conferidas. Erro não anda o relógio, então
+    // a próxima tentativa é já no ciclo seguinte.
+    let highscores = null;
+    if (Date.now() - lastTopPlayersFetchAt >= TOP_PLAYERS_FETCH_INTERVAL_MS) {
+      highscores = await tibiaAPI.getHighscores(1, { filterWorld: true });
+      if (highscores && !highscores.error) {
+        lastTopPlayersFetchAt = Date.now();
+      }
+    }
     const bans = await tibiaAPI.getBans();
     const transfers = await tibiaAPI.getTransfers();
 
     const dailyInfo = mergeDailyInfoData({ boosted, worldStatus, news, changelog });
     let dailyInfoUpdated = false;
     let bazaarUpdated = false;
+    // Monitorados lidos 1x e reusados no Top Players e nos
+    // alertas (null = Mongo fora; alertas relêem se precisar).
+    const monitoredMapForChannels = await getMonitoredMapSafe();
     if (teamspeak) {
       dailyInfoUpdated = await updateDailyInfoChannel(teamspeak, dailyInfo.data, {
         hasFreshData: dailyInfo.hasFreshData,
       });
       bazaarUpdated = await updateBazaarChannel(teamspeak, bazaar);
+      // Ordem importa: cada um ancora no canal de cima já criado/
+      // movido nesta mesma rodada. Falha aqui dentro não derruba
+      // o ciclo nem os alertas (try/catch próprio) e não segura o
+      // retry pós-SS, que continua sendo Daily Info + Bazaar.
+      await updateTopPlayersChannel(teamspeak, highscores, monitoredMapForChannels);
+      await updateWorldsChannel(teamspeak, worlds);
     }
 
     // Pra rodada pós-SS ser considerada concluída, o essencial do
@@ -1069,7 +1537,7 @@ const runExtrasCycle = async (teamspeak, reason = 'normal') => {
     }
     state = state || {};
 
-    const monitoredMap = await getMonitoredMap();
+    const monitoredMap = monitoredMapForChannels || await getMonitoredMap();
     state = await checkNewsAlerts(teamspeak, news, state);
     state = await checkChangelogAlert(teamspeak, changelog, state);
     state = await checkBanAlerts(teamspeak, bans, state, monitoredMap);
@@ -1130,7 +1598,7 @@ const schedulePostServerSaveCycle = (teamspeak, delayMs = null) => {
 export const startRubinotExtras = (teamspeak) => {
   if (started) return;
   started = true;
-  console.log('[EXTRAS] Daily Info + Bazaar (canais) e alertas (notícia/versão/ban/transfer) iniciados (ciclo de 10 min + rodada pós-SS às 10:02).');
+  console.log('[EXTRAS] Daily Info + Bazaar + Top Players + Status dos Mundos (canais) e alertas (notícia/versão/ban/transfer) iniciados (ciclo de 10 min, Top Players a cada 30 min + rodada pós-SS às 10:02).');
   setTimeout(() => runExtrasCycle(teamspeak), FIRST_RUN_DELAY_MS);
   setInterval(() => runExtrasCycle(teamspeak), CYCLE_MS);
   schedulePostServerSaveCycle(teamspeak);
@@ -1139,6 +1607,8 @@ export const startRubinotExtras = (teamspeak) => {
 // Exportados pra simulação/teste da formatação e do agendamento.
 export {
   buildDailyInfoDescription,
+  buildTopPlayersDescription,
+  buildWorldsDescription,
   getNextPostServerSaveMoment,
   getPostServerSaveRetryDelayMs,
 };

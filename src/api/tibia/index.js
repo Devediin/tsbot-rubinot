@@ -24,7 +24,9 @@ let onlineCache = {
   players: []
 };
 
-// ID confirmado na resposta de filtros do /api/bazaar. O cache evita
+// ID confirmado na resposta de filtros do /api/bazaar e reusado no
+// filtro world=<id> do /api/highscores (confirmado 2026-12-12).
+// O cache evita
 // uma requisição extra de descoberta no mundo principal do bot; para
 // outro mundo, o ID é descoberto em filters.worlds e reutilizado.
 const bazaarWorldIdCache = new Map([
@@ -192,29 +194,63 @@ export default class TibiaAPI {
 
   /* -------------------------------------
      HIGHSCORES / RANKING
+     Confirmado na API em 2026-12-12: o filtro de mundo é o mesmo
+     do bazaar, world=<id numérico> (world=38 devolve só Infernum,
+     com rank renumerado a partir de 1; world=Infernum devolve
+     vazio). Sem filtro, a página 1 é o ranking global. A página
+     vem com até 1000 jogadores, então 1 requisição cobre o top
+     inteiro que o canal Top Players mostra. A vocação vem
+     NUMÉRICA (5 Master Sorcerer, 6 Elder Druid, 7 Royal Paladin,
+     8 Elite Knight, 10 Exalted Monk — cruzado com
+     /api/characters/search); quem exibe traduz o número.
+     Uso: getHighscores(1) = global (comportamento antigo);
+     getHighscores(1, { filterWorld: true }) = só o mundo do bot.
+     O retorno mantém o formato antigo e ganha error/totalCount/
+     worldId pra quem chama distinguir erro de ranking vazio.
      ------------------------------------- */
-  async getHighscores(page = 1) {
+  async getHighscores(page = 1, options = {}) {
     try {
-      const data = await this.requestApi(`/api/highscores?page=${page}`);
-      const players = data.players || [];
+      let worldId = Number(options.worldId) || null;
+      if (!worldId && options.filterWorld) {
+        // Infernum (38) já está no cache: no uso normal isto não
+        // faz requisição extra. Outro mundo paga 1 descoberta.
+        worldId = await this.resolveBazaarWorldId();
+      }
+      const endpoint = worldId
+        ? `/api/highscores?page=${page}&world=${worldId}`
+        : `/api/highscores?page=${page}`;
+      const data = await this.requestApi(endpoint);
+      const players = Array.isArray(data.players) ? data.players : [];
 
       return {
         data: {
           highscores: {
             highscore_list: players.map((p, idx) => ({
-              rank: p.rank || (idx + 1 + (page - 1) * 50),
+              rank: Number(p.rank) || (idx + 1),
               name: p.name,
               vocation: p.vocation,
-              world: p.worldName || this.worldName,
-              level: p.level,
+              world: p.worldName || p.world || this.worldName,
+              level: Number(p.level) || 0,
               value: Number(p.value || p.experience || 0)
             }))
           }
-        }
+        },
+        totalCount: Number(data.totalCount) || players.length,
+        cachedAt: data.cachedAt || null,
+        filtered: Boolean(worldId),
+        worldId: worldId || null,
+        error: false
       };
     } catch (error) {
       console.error(`[RUBINOT API ERROR] getHighscores (Página ${page}):`, error.message);
-      return { data: { highscores: { highscore_list: [] } } };
+      return {
+        data: { highscores: { highscore_list: [] } },
+        totalCount: 0,
+        cachedAt: null,
+        filtered: false,
+        worldId: null,
+        error: true
+      };
     }
   }
 
@@ -465,6 +501,46 @@ export default class TibiaAPI {
     } catch (error) {
       console.error('[RUBINOT API ERROR] getWorldStatus:', error.message);
       return null;
+    }
+  }
+
+  // Todos os mundos (canal Status dos Mundos). Confirmado na API
+  // em 2026-12-12: /api/worlds devolve worlds[] (name, pvpType,
+  // pvpTypeLabel, worldType, locked, creationDate, instanced,
+  // playersOnline) + totalOnline + overallRecord +
+  // overallRecordTime. Erro vira { worlds: [], error: true } pra
+  // quem chama preservar a última descrição boa do canal.
+  async getWorlds() {
+    try {
+      const data = await this.requestApi('/api/worlds');
+      const rawWorlds = Array.isArray(data.worlds) ? data.worlds : [];
+      return {
+        worlds: rawWorlds
+          .filter((world) => world && world.name)
+          .map((world) => ({
+            name: world.name,
+            pvpType: world.pvpType || '',
+            pvpTypeLabel: world.pvpTypeLabel || world.pvpType || '',
+            worldType: world.worldType || '',
+            locked: Boolean(world.locked),
+            creationDate: world.creationDate || null,
+            instanced: Boolean(world.instanced),
+            playersOnline: Number(world.playersOnline) || 0,
+          })),
+        totalOnline: Number(data.totalOnline) || 0,
+        overallRecord: Number(data.overallRecord) || 0,
+        overallRecordTime: data.overallRecordTime || null,
+        error: false,
+      };
+    } catch (error) {
+      console.error('[RUBINOT API ERROR] getWorlds:', error.message);
+      return {
+        worlds: [],
+        totalOnline: 0,
+        overallRecord: 0,
+        overallRecordTime: null,
+        error: true,
+      };
     }
   }
 

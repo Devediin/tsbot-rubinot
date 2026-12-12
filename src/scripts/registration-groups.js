@@ -12,10 +12,42 @@ function normalizeDescription(description = '') {
 }
 
 // BUSCA PELA TAG "Main: NomeDoChar" (servidor Rubinot separado; tag Rubinot: não é mais necessária)
-function extractMain(description = '') {
+export function extractMain(description = '') {
   const normalized = normalizeDescription(description);
   const match = normalized.match(/Main\s*[:=-]\s*([^|\r\n#,]+)/i);
   return match ? match[1].trim() : null;
+}
+
+// BUSCA PELA TAG "Makers: Nome1, Nome2" (mesmo formato usado no SPK).
+// A lista termina em |, # ou quebra de linha; vírgula separa os chars.
+export function extractMakers(description = '') {
+  const normalized = normalizeDescription(description);
+  const match = normalized.match(/Makers?\s*[:=-]\s*([^|#\r\n]+)/i);
+  if (!match) return [];
+  const seen = new Set();
+  return match[1]
+    .split(',')
+    .map((name) => name.trim())
+    .filter((name) => {
+      const key = name.toLowerCase();
+      if (!name || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
+// Main + makers, sem repetir o mesmo char (comparação sem caixa).
+export function extractDescriptionCharacters(description = '') {
+  const names = [];
+  const seen = new Set();
+  for (const name of [extractMain(description), ...extractMakers(description)]) {
+    if (!name) continue;
+    const key = String(name).trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    names.push(String(name).trim());
+  }
+  return names;
 }
 
 function getVocationName(vocation = '') {

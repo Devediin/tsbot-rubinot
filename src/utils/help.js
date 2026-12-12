@@ -19,6 +19,12 @@ export const formatHelpMessage = (dbUserGroups = []) => {
 [b]📢 CANAIS DE INFORMAÇÃO[/b]
 Daily Info - Boosted do dia, online, notícias e versão
 Bazaar - Leilões do Infernum encerrando em breve
+Top Players - Top 25 do Infernum por experiência
+Status dos Mundos - Online, tipo PvP e locked de cada mundo
+
+[b]👤 REGISTRO E VISITANTE[/b]
+Membro (Registrado ou staff): coloque [b]Main: NomeDoChar[/b] e, se tiver, [b]Makers: Nome1, Nome2[/b] na descrição. O bot adiciona esses chars aos Friends sozinho.
+Visitante: acesso temporário por 24h, sem ver Friends/Enemys/Neutrals e sem entrar na lista. Pra renovar, um admin tira e recoloca o grupo Visitante (o prazo recomeça).
 
 
 `;

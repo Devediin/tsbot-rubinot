@@ -26,6 +26,7 @@ import {
 } from '../../scripts/client';
 import { moveAfkClients } from '../../scripts/afk';
 import { syncRegistrationGroups, syncClientLevelGroupByMainCharacter } from '../../scripts/registration-groups';
+import { protectListChannels } from '../../scripts/auto-registro.js';
 import {
   updateChannel,
   upsertNeutralPageChannel,
@@ -862,6 +863,8 @@ export const startTasks = (teamspeak) => {
 
         await updateChannel(teamspeak, 'enemy', enemyOnlineOfflineData, channelListsName);
         await updateChannel(teamspeak, 'friend', friendOnlineOfflineData, channelListsName);
+        // Visitante (subscribe 10) não vê as listas: subscribe 20.
+        await protectListChannels(teamspeak);
 
         await moveAfkClients(teamspeak);
       }
@@ -933,6 +936,8 @@ export const startTasks = (teamspeak) => {
           await upsertNeutralPageChannel(teamspeak, i, rangeLabel, description);
         }
         await deleteUnusedNeutralPageChannels(teamspeak, neutralPages.map((_, index) => index));
+        // Páginas novas de neutrals também nascem escondidas do Visitante.
+        await protectListChannels(teamspeak);
       }
       await updateMeta();
     } catch (error) {

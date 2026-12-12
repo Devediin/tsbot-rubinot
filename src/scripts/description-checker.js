@@ -12,10 +12,10 @@
 // nem tira poder nenhum — é só o rótulo.
 //
 // QUEM NÃO É COBRADO: ServerQuery, e quem está num grupo de staff
-// ("Server Admin", "Admin", "Bot Admin", "Bot Moderator" e o grupo em
-// branco). Os grupos de staff são resolvidos POR NOME pelo cache do
-// TS3 (getGroupId) — nada de sgid hardcoded. Se um nome não existir
-// no cache, ele simplesmente não isenta ninguém (não é staff).
+// ("Server Admin", "Admin", "Leader", "Bot Admin", "Bot Moderator" e
+// o grupo em branco). Os grupos de staff são resolvidos POR NOME
+// pelo cache do TS3 (getGroupId) — nada de sgid hardcoded. Se um nome
+// não existir no cache, ele simplesmente não isenta ninguém.
 //
 // O grupo "Sem Descricao" precisa existir no TS Rubinot. Se não
 // existir, o verificador loga o erro e fica desligado.
@@ -32,7 +32,7 @@ const KICK_AFTER_MINUTES = 15;
 const NO_DESC_GROUP_NAME = 'Sem Descricao';
 // Nomes dos grupos de staff (o '' é o grupo em branco). Resolvidos
 // por nome no cache do TS3 — se algum não existir, não isenta ninguém.
-const STAFF_GROUP_NAMES = ['Server Admin', 'Admin', 'Bot Admin', 'Bot Moderator', ''];
+const STAFF_GROUP_NAMES = ['Server Admin', 'Admin', 'Leader', 'Bot Admin', 'Bot Moderator', ''];
 
 const POKE_MSG = '⚠️ Sem descrição! Coloque o nome do seu char na descrição ou você será kickado em 15 min.';
 const PM_MSG = `⚠️ Você está sem descrição no TS3!
@@ -98,7 +98,19 @@ async function checkDescriptions(teamspeak) {
           groups = getServerGroups(info);
         } catch (_) {}
       }
-      if (groups.some((sgid) => staffSgids.has(sgid))) continue;
+      if (groups.some((sgid) => staffSgids.has(sgid))) {
+        // Staff não é cobrado. Se carrega o marcador Sem Descricao
+        // (de uma época sem descrição ou antes de virar staff),
+        // tira agora — senão o grupo fica grudado pra sempre.
+        if (noDescMembers.has(cldbid)) {
+          try {
+            await teamspeak.serverGroupDelClient(cldbid, noDescSgid);
+            console.log('[DESC] Tirei "' + nickname + '" (staff) do grupo Sem Descricao.');
+          } catch (_) {}
+        }
+        warnedAt.delete(cldbid);
+        continue;
+      }
 
       let desc = '';
       try {
