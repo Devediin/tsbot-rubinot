@@ -16,12 +16,20 @@ export const formatHelpMessage = (dbUserGroups = []) => {
 !guild <nome> - Membros online da guild
 !checkprice <item> - Preço do item. Ex: !checkprice Gnome Helmet
 !foco <nome> - Ativa/desativa alerta de foco
+!resp [lista|código|sair] - Fila de respawn. Ex: !resp, !resp falcon, !resp sair
 
 [b]📢 CANAIS DE INFORMAÇÃO[/b]
-Daily Info - Boosted do dia, online, notícias e versão
-Bazaar - Leilões do Infernum encerrando em breve
-Top Players - Top 10 por vocação do Infernum por experiência
-Status dos Mundos - Online, tipo PvP e locked de cada mundo
+📅 Daily Info - Boosted do dia, online, notícias e versão
+🛒 Char Bazaar - Leilões do Infernum encerrando em breve
+🏆 Top Players - Top 10 por vocação do Infernum por experiência
+🌐 Status dos Mundos - Online, tipo PvP e locked de cada mundo
+💀 Last Deaths - Mortes PvP/PvE do dia (só membros)
+🎯 Hunted Tracker - Inimigos online + exiva (só membros)
+🌍 Transferências - Quem chegou/saiu do mundo (30 dias)
+🚫 Bans - Bans recentes
+⚔️ War - Placar de mortes friend x enemy (só membros)
+📈 EXP de Ontem - EXP feita/perdida friend x enemy no dia anterior (só membros)
+Respawn List / Respawn - Lista e fila de respawn (!resp)
 
 [b]👤 REGISTRO E VISITANTE[/b]
 Sem descrição? Mande por PM pro bot: [b]!desc NomeDoChar[/b] (com makers: [b]!desc NomeDoChar, Maker1, Maker2[/b]). O bot valida no Rubinot e coloca a descrição pra você.
@@ -42,7 +50,7 @@ Visitante: acesso temporário por 24h, sem ver Friends/Enemys/Neutrals e sem ent
     const commandName = howToUse.split(' ')[0];
 
     // ignora comandos públicos que já mostramos acima
-    const publicCommands = ['!desc','!share','!loot','!hunt','!lk','!char','!guild','!checkprice','!foco'];
+    const publicCommands = ['!desc','!share','!loot','!hunt','!lk','!char','!guild','!checkprice','!foco','!resp'];
     if (publicCommands.includes(commandName)) return;
 
     let isVisible = false;

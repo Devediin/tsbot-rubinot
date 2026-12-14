@@ -35,6 +35,7 @@ import TibiaAPI from '../api/tibia/index.js';
 import Characters from '../api/models/characters.js';
 import { sendMassPoke, sendMassPrivateMessage } from './client.js';
 import { prefixoNatal } from '../utils/tema.js';
+import { startRespawnChecker } from './respawn-checker.js';
 
 const { WORLD_NAME } = process.env;
 const WORLD = WORLD_NAME || 'Infernum';
@@ -50,10 +51,19 @@ const POST_SERVER_SAVE_RETRY_DELAYS_MS = [120000, 180000, 300000];
 const STATE_COLLECTION = 'rubinot_extras_state';
 const MAX_SEEN_KEYS = 300;
 const MAX_NEWS_ALERTS_PER_CYCLE = 3;
-const BAZAAR_CHANNEL_NAME = '[cspacer]Bazaar';
-const BAZAAR_TOP_PER_VOCATION = 10;
-const TOP_PLAYERS_CHANNEL_NAME = '[cspacer]Top Players';
-const WORLDS_CHANNEL_NAME = '[cspacer]Status dos Mundos';
+const BAZAAR_CHANNEL_NAME = '[cspacer]🛒 Char Bazaar';
+const BAZAAR_SHOWN_LIMIT = 25; // encerrando mais cedo primeiro, sem corte do SS
+const TOP_PLAYERS_CHANNEL_NAME = '[cspacer]🏆 Top Players';
+const WORLDS_CHANNEL_NAME = '[cspacer]🌐 Status dos Mundos';
+const LAST_DEATHS_CHANNEL_NAME = '[cspacer]💀 Last Deaths';
+const HUNTED_CHANNEL_NAME = '[cspacer]🎯 Hunted Tracker';
+const TRANSFERS_CHANNEL_NAME = '[cspacer]🌍 Transferências';
+const BANS_CHANNEL_NAME = '[cspacer]🚫 Bans';
+const WAR_CHANNEL_NAME = '[cspacer]⚔️ War';
+const EXP_CHANNEL_NAME = '[cspacer]📈 EXP de Ontem';
+const HELP_CHANNEL_DESCRIPTION = `${prefixoNatal()}❓ [b]HELP CHANNEL — RUBINOT[/b]\n━━━━━━━━━━━━━━━━━━\nManda [b]!help[/b] por PM pro bot pra ver todos os comandos.\n\nSem descrição? Manda por PM: [b]!desc NomeDoChar[/b] (com makers: [b]!desc NomeDoChar, Maker1, Maker2[/b]).`;
+const EXP_SNAPSHOT_MAX_PAGES = 20;
+const MEMBER_CHANNEL_SUBSCRIBE_POWER = 20;
 const TOP_PLAYERS_PER_VOCATION = 10;
 // Teto de páginas do highscores por rodada: para antes se fechar
 // o top 10 das 5 vocações promovidas ou se o ranking acabar.
@@ -105,6 +115,38 @@ const worldsChannelState = {
   errorLogged: false,
 };
 const lastDescriptionByCid = new Map();
+// Proteção já aplicada neste boot (cid -> "subscribe/join"): evita
+// channelSetPerm a cada ciclo (Last Deaths roda a cada 15s).
+const channelProtectionApplied = new Map();
+const channelProtectionRetryAt = new Map();
+const mkChannelState = () => ({ createAttempted: false, missingLogged: false, anchorMissingLogged: false, duplicateLogged: false, lastSuccessfulDescription: null, errorLogged: false });
+const lastDeathsChannelState = mkChannelState();
+const huntedChannelState = mkChannelState();
+const transfersChannelState = mkChannelState();
+const bansChannelState = mkChannelState();
+const warChannelState = mkChannelState();
+const expChannelState = mkChannelState();
+const banCharacterCache = new Map();
+const deathCharacterCache = new Map();
+let expSnapshotRunning = false;
+let lastDeathsLastCycleLogAt = 0;
+let lastDeathsLastCycleCount = -1;
+let huntedPrevOnline = null;
+let huntedPrevOnlineSince = {};
+let huntedLastSeen = {};
+let huntedEvents = [];
+let huntedStateLoaded = false;
+let lastDeathsCycleRunning = false;
+const LAST_DEATHS_PER_SECTION = 25;
+const LAST_DEATHS_MAX_DESCRIPTION_BYTES = 7000;
+let lastDeathsSeen = null; // Map key -> {detectedAt, latencySec}
+let lastDeathsBaselineDone = false;
+let lastDeathsFeed = null; // Map key -> morte do Infernum acumulada desde o SS
+let lastDeathsFeedCycleStart = null;
+let lastDeathsBackfillDone = false;
+let lastDeathsFetchPromise = null;
+let huntedLastMasslogAt = 0;
+let huntedCycleRunning = false;
 
 /* ---------------- helpers ---------------- */
 
@@ -152,6 +194,21 @@ const formatNumberBR = (value) => {
   const num = Number(value);
   if (!Number.isFinite(num)) return String(value || '0');
   return num.toLocaleString('pt-BR');
+};
+
+// EXP curta igual o Edson pediu: 5.633.455.817 -> 5,6kkk;
+// 12.500.000 -> 12,5kk; 1.500 -> 1,5k. Uma casa decimal com
+// vírgula, sem ",0" sobrando.
+export const formatExpShort = (value) => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '0';
+  const abs = Math.abs(num);
+  const sign = num < 0 ? '-' : '';
+  if (abs < 1000) return sign + String(Math.round(abs));
+  const divisor = abs >= 1000000000 ? 1000000000 : abs >= 1000000 ? 1000000 : 1000;
+  const suffix = divisor === 1000000000 ? 'kkk' : divisor === 1000000 ? 'kk' : 'k';
+  const scaled = (abs / divisor).toFixed(1).replace('.', ',').replace(',0', '');
+  return sign + scaled + suffix;
 };
 
 const formatTimeLeft = (endMoment, now = moment()) => {
@@ -316,6 +373,18 @@ const findChannelInList = (channels, needle) => {
   return (channels || []).find((channel) => getChannelName(channel).toLowerCase().includes(lowerNeedle)) || null;
 };
 
+const normalizeChannelName = (name) => String(name || '')
+  .replace(/^\[cspacer[^\]]*\]/i, '')
+  .toLowerCase()
+  .replace(/^[^a-z0-9]+/i, '')
+  .replace(/\s*\(\d+\/\d+\)\s*$/, '')
+  .trim();
+
+const findChannelExactInList = (channels, needle) => {
+  const target = normalizeChannelName(needle);
+  return (channels || []).find((channel) => normalizeChannelName(getChannelName(channel)) === target) || null;
+};
+
 const findChannelByName = async (teamspeak, needle) => {
   const channels = await teamspeak.channelList();
   return findChannelInList(channels, needle);
@@ -323,12 +392,46 @@ const findChannelByName = async (teamspeak, needle) => {
 
 // Edita a descrição só se mudou (não spamma o log do TS3 à toa).
 const setChannelDescription = async (teamspeak, channel, description) => {
-  const cid = channel && channel.propcache && channel.propcache.cid;
+  const cid = getChannelCid(channel);
   if (!cid) return false;
   if (lastDescriptionByCid.get(String(cid)) === description) return true;
   await teamspeak.channelEdit(cid, { channel_description: description });
   lastDescriptionByCid.set(String(cid), description);
   return true;
+};
+
+// Subscribe/join NÃO são propriedades do channelEdit/channelCreate:
+// são permissões do canal (i_channel_needed_*), aplicadas via
+// channelSetPerm — igual o SPK faz. Misturar channel_needed_* no
+// mesmo channelEdit da descrição faz o TS3 recusar o comando
+// inteiro: a descrição nunca atualiza (Last Deaths capturava no
+// log, mas o canal ficava velho — Edson 2026-12-14 08:32).
+// Aqui a proteção é separada e nunca bloqueia a descrição.
+const applyChannelProtection = async (teamspeak, channel, subscribePower, label) => {
+  const cid = getChannelCid(channel);
+  if (!cid || typeof teamspeak.channelSetPerm !== 'function') return false;
+  const wanted = subscribePower + '/' + INFO_CHANNEL_JOIN_POWER;
+  if (channelProtectionApplied.get(String(cid)) === wanted) return true;
+  const propcache = (channel && channel.propcache) || {};
+  const currentSubscribe = Number(propcache.channel_needed_subscribe_power);
+  const currentJoin = Number(propcache.channel_needed_join_power);
+  if (currentSubscribe === subscribePower && currentJoin === INFO_CHANNEL_JOIN_POWER) {
+    channelProtectionApplied.set(String(cid), wanted);
+    return true;
+  }
+  if (Date.now() < (channelProtectionRetryAt.get(String(cid)) || 0)) return false;
+  try {
+    await teamspeak.channelSetPerm(cid, 'i_channel_needed_subscribe_power', subscribePower);
+    await teamspeak.channelSetPerm(cid, 'i_channel_needed_join_power', INFO_CHANNEL_JOIN_POWER);
+    channelProtectionApplied.set(String(cid), wanted);
+    channelProtectionRetryAt.delete(String(cid));
+    console.log('[EXTRAS] Canal ' + label + ' (cid ' + cid + '): proteção aplicada (subscribe ' + subscribePower + ', join ' + INFO_CHANNEL_JOIN_POWER + ').');
+    return true;
+  } catch (error) {
+    channelProtectionRetryAt.set(String(cid), Date.now() + 300000);
+    console.error('[EXTRAS] Canal ' + label + ' (cid ' + cid + '): erro aplicando proteção (descrição não é afetada):', error.message || error);
+    return false;
+  }
 };
 
 /* ---------------- Daily Info ---------------- */
@@ -526,8 +629,8 @@ const normalizeAuction = (item) => {
   if (!item) return null;
   const name = pick(item, ['name', 'characterName', 'charName']) || (item.character && item.character.name) || null;
   // auctionEnd é epoch em segundos na API. Sem data legível não dá
-  // pra afirmar que termina antes do SS, então o leilão fica fora
-  // do recorte do canal (mas continua contado nos recebidos).
+  // pra ordenar por término, então o leilão fica fora da lista do
+  // canal (mas continua contado nos recebidos).
   const endMoment = parseDateValue(pick(item, ['auctionEnd', 'endDate', 'endsAt', 'auction_end', 'end']));
   // currentValue vem 0 quando ainda não há lance; nesse caso o
   // preço que interessa é o inicial.
@@ -560,79 +663,26 @@ const unwrapAuctions = (auctions) => {
   return [];
 };
 
-// Ordem fixa das seções no canal. Vocação fora da lista (ou sem
-// vocação na API) vai pro fim, na ordem em que aparece entre os
-// leilões que terminam primeiro.
-const BAZAAR_VOCATION_ORDER = [
-  'Elite Knight',
-  'Knight',
-  'Royal Paladin',
-  'Paladin',
-  'Elder Druid',
-  'Druid',
-  'Master Sorcerer',
-  'Sorcerer',
-  'Exalted Monk',
-  'Monk',
-];
-
-const BAZAAR_VOCATION_ICONS = {
-  'Elite Knight': '⚔️',
-  Knight: '⚔️',
-  'Royal Paladin': '🏹',
-  Paladin: '🏹',
-  'Elder Druid': '🌿',
-  Druid: '🌿',
-  'Master Sorcerer': '🔮',
-  Sorcerer: '🔮',
-  'Exalted Monk': '👊',
-  Monk: '👊',
-};
-
-const bazaarVocationOrderIndex = (vocation) => {
-  const index = BAZAAR_VOCATION_ORDER.indexOf(vocation);
-  return index === -1 ? BAZAAR_VOCATION_ORDER.length : index;
-};
-
-// Agrupa mantendo, dentro de cada vocação, a ordem de encerramento
-// (a lista de entrada já vem ordenada por auctionEnd).
-const groupBazaarAuctionsByVocation = (auctions) => {
-  const groupsByVocation = new Map();
-  for (const auction of auctions) {
-    const vocation = auction.vocation || 'Sem vocação';
-    if (!groupsByVocation.has(vocation)) {
-      groupsByVocation.set(vocation, { vocation, auctions: [] });
-    }
-    groupsByVocation.get(vocation).auctions.push(auction);
-  }
-  return [...groupsByVocation.values()]
-    .sort((a, b) => bazaarVocationOrderIndex(a.vocation) - bazaarVocationOrderIndex(b.vocation));
-};
-
 const buildBazaarDescription = (bazaarResult = {}) => {
   const result = Array.isArray(bazaarResult) ? { auctions: bazaarResult } : (bazaarResult || {});
   const auctions = unwrapAuctions(result.auctions || result);
   const now = moment();
-  const nextServerSave = getNextServerSaveMoment(now);
-  const serverSaveLabel = formatServerSaveLabel(nextServerSave);
   const normalized = auctions.map(normalizeAuction).filter(Boolean);
   const worldAuctions = normalized.filter(
     (auction) => auction.worldName.toLowerCase() === WORLD.toLowerCase()
   );
-  // Recorte pedido: só o que termina antes do próximo SS, agrupado
-  // por vocação, no máximo BAZAAR_TOP_PER_VOCATION por vocação e
-  // quem termina primeiro na frente dentro de cada seção.
-  const endingBeforeServerSave = worldAuctions
-    .filter((auction) => auction.endMoment
-      && auction.endMoment.isAfter(now)
-      && auction.endMoment.isBefore(nextServerSave))
+  // Recorte pedido (Edson, 2026-12-14): sem corte do server save —
+  // os que encerram mais cedo primeiro, em ordem de término.
+  const endingSoonest = worldAuctions
+    .filter((auction) => auction.endMoment && auction.endMoment.isAfter(now))
     .sort((a, b) => a.endMoment.valueOf() - b.endMoment.valueOf());
+  const shownAuctions = endingSoonest.slice(0, BAZAAR_SHOWN_LIMIT);
   const totalFiltered = Number(result.total) || worldAuctions.length;
   const pagesConsulted = Number(result.pagesConsulted) || 1;
 
   let description = `[b]${prefixoNatal()}🏷️ BAZAAR — ${WORLD}[/b]\n`;
   description += '━━━━━━━━━━━━━━━━━━\n';
-  description += `Leilões terminando antes do próximo SS (${serverSaveLabel}), por vocação (até ${BAZAAR_TOP_PER_VOCATION} por vocação):\n\n`;
+  description += `⏰ Encerrando mais cedo — ordem de término (${shownAuctions.length} primeiros):\n\n`;
 
   if (result.error) {
     description += 'Não consegui consultar os leilões agora. Tento de novo no próximo ciclo.\n';
@@ -641,18 +691,16 @@ const buildBazaarDescription = (bazaarResult = {}) => {
       description,
       received: 0,
       active: 0,
-      endingBeforeServerSave: 0,
+      endingSoonest: 0,
       shown: 0,
-      vocationGroups: 0,
       totalFiltered: 0,
       pagesConsulted: 0,
       normalized,
-      nextServerSave,
     };
   }
 
-  if (endingBeforeServerSave.length === 0) {
-    description += `Nenhum leilão do ${WORLD} termina antes do próximo SS (${serverSaveLabel}).\n`;
+  if (shownAuctions.length === 0) {
+    description += `Nenhum leilão ativo do ${WORLD} no momento.\n`;
     if (totalFiltered > 0) {
       description += `Há ${formatNumberBR(totalFiltered)} leilões ativos do ${WORLD} no total.\n`;
     }
@@ -661,57 +709,34 @@ const buildBazaarDescription = (bazaarResult = {}) => {
       description,
       received: normalized.length,
       active: worldAuctions.length,
-      endingBeforeServerSave: 0,
+      endingSoonest: 0,
       shown: 0,
-      vocationGroups: 0,
       totalFiltered,
       pagesConsulted,
       normalized,
-      nextServerSave,
     };
   }
 
-  const vocationGroups = groupBazaarAuctionsByVocation(endingBeforeServerSave);
-  let shown = 0;
-
-  for (let groupIndex = 0; groupIndex < vocationGroups.length; groupIndex++) {
-    const group = vocationGroups[groupIndex];
-    const groupShown = group.auctions.slice(0, BAZAAR_TOP_PER_VOCATION);
-    shown += groupShown.length;
-
-    if (groupIndex > 0) description += '\n';
-    const icon = BAZAAR_VOCATION_ICONS[group.vocation] || '🔹';
-    const countLabel = group.auctions.length > groupShown.length
-      ? `${groupShown.length} de ${group.auctions.length}`
-      : String(groupShown.length);
-    description += `[b]${icon} ${group.vocation}[/b] (${countLabel})\n`;
-
-    for (const auction of groupShown) {
-      const priceLabel = auction.price !== null && auction.price !== undefined
-        ? '💰 ' + formatNumberBR(auction.price)
-        : '💰 —';
-      const timeLabel = '⏳ ' + formatTimeLeft(auction.endMoment);
-      const levelLabel = auction.level > 0 ? `lvl ${auction.level}` : 'lvl —';
-      description += `• [b]${auction.name}[/b] — ${levelLabel} — ${priceLabel} — ${timeLabel}\n`;
-    }
-
-    if (group.auctions.length > groupShown.length) {
-      description += `… e mais ${group.auctions.length - groupShown.length} ${group.vocation} terminando antes do SS.\n`;
-    }
-  }
+  shownAuctions.forEach((auction, index) => {
+    const priceLabel = auction.price !== null && auction.price !== undefined
+      ? '💰 ' + formatNumberBR(auction.price)
+      : '💰 —';
+    const timeLabel = '⏳ ' + formatTimeLeft(auction.endMoment);
+    const levelLabel = auction.level > 0 ? `lvl ${auction.level}` : 'lvl —';
+    const vocationLabel = auction.vocation ? ` ${auction.vocation}` : '';
+    description += `${index + 1}. [b]${auction.name}[/b] — ${levelLabel}${vocationLabel} — ${priceLabel} — ${timeLabel}\n`;
+  });
 
   description += '\nAtualiza a cada 10 min.';
   return {
     description,
     received: normalized.length,
     active: worldAuctions.length,
-    endingBeforeServerSave: endingBeforeServerSave.length,
-    shown,
-    vocationGroups: vocationGroups.length,
+    endingSoonest: endingSoonest.length,
+    shown: shownAuctions.length,
     totalFiltered,
     pagesConsulted,
     normalized,
-    nextServerSave,
   };
 };
 
@@ -720,17 +745,16 @@ const updateBazaarChannel = async (teamspeak, bazaarResult) => {
     description,
     received,
     active,
-    endingBeforeServerSave,
+    endingSoonest,
     shown,
-    vocationGroups,
     totalFiltered,
     pagesConsulted,
     normalized,
   } = buildBazaarDescription(bazaarResult);
 
   // Diagnóstico no log: recebidos na página filtrada, ativos do
-  // mundo nela, quantos terminam antes do SS, quantos foram
-  // exibidos por vocação e o total filtrado.
+  // mundo nela, quantos encerram mais cedo foram exibidos em
+  // ordem de término e o total filtrado.
   const bazaarApiError = Boolean(bazaarResult && bazaarResult.error);
   if (bazaarApiError) {
     // Durante o SS a API pode falhar: se já existe uma descrição
@@ -750,7 +774,7 @@ const updateBazaarChannel = async (teamspeak, bazaarResult) => {
     const worldsSeen = [...new Set(normalized.map((a) => a.worldName || '(sem mundo)'))].slice(0, 5);
     console.log(`[EXTRAS] Bazaar: ${received} leilões recebidos, 0 ativos no ${WORLD} (total filtrado: ${totalFiltered}, páginas consultadas: ${pagesConsulted}). Mundos na resposta: ${worldsSeen.join(', ')}`);
   } else {
-    console.log(`[EXTRAS] Bazaar: ${received} leilões recebidos, ${active} ativos no ${WORLD}, ${endingBeforeServerSave} terminando antes do próximo SS, ${shown} exibidos em ${vocationGroups} vocações (até ${BAZAAR_TOP_PER_VOCATION} por vocação; total filtrado: ${totalFiltered}, páginas consultadas: ${pagesConsulted}).`);
+    console.log(`[EXTRAS] Bazaar: ${received} leilões recebidos, ${active} ativos no ${WORLD}, ${shown} encerrando mais cedo exibidos em ordem de término de ${endingSoonest} ativos com data (total filtrado: ${totalFiltered}, páginas consultadas: ${pagesConsulted}).`);
   }
 
   const channels = await teamspeak.channelList();
@@ -804,30 +828,233 @@ const updateBazaarChannel = async (teamspeak, bazaarResult) => {
 
   bazaarMissingLogged = false;
 
-  // Canal já existe: atualiza a descrição se mudou E corrige a
-  // posição se não estiver logo abaixo do Daily Info (era o caso:
-  // nasceu abaixo do AFK). Um channelEdit só com tudo junto.
+  // Canal já existe: só nome/descrição. POSIÇÃO quem manda é o
+  // organizador da árvore (runChannelTreeCycle) — se cada ciclo
+  // reposicionasse o seu canal, eles brigavam entre si e a árvore
+  // ficava mudando na frente do Edson (foto 2026-12-14 08:22).
   const cid = getChannelCid(channel);
   if (!cid) return false;
   const editParams = {};
+  if (getChannelName(channel) !== BAZAAR_CHANNEL_NAME) editParams.channel_name = BAZAAR_CHANNEL_NAME;
   if (lastDescriptionByCid.get(String(cid)) !== description) {
     editParams.channel_description = description;
-  }
-  const needsMove = anchorCid > 0 && (getChannelOrder(channel) !== anchorCid || getChannelPid(channel) !== anchorPid);
-  if (needsMove) {
-    editParams.channel_order = anchorCid;
-    editParams.cpid = anchorPid;
   }
   if (Object.keys(editParams).length > 0) {
     await teamspeak.channelEdit(cid, editParams);
     if (editParams.channel_description) lastDescriptionByCid.set(String(cid), description);
-    if (needsMove) console.log('[EXTRAS] Canal Bazaar movido pra logo abaixo do Daily Info.');
   }
   if (!bazaarApiError) {
     lastSuccessfulBazaarDescription = description;
     bazaarErrorLogged = false;
   }
   return !bazaarApiError;
+};
+
+
+/* ---------------- árvore de canais (profissional) ---------------- */
+
+// Ordem fixa + separação profissional (Edson 2026-12-14 08:22:
+// "formata melhor, tá muito poluído, divide, separação
+// profissional, use as linhas de separação"):
+//   *** NiideHelp TS BOT ***
+//   ❓ Help channel · 📅 Daily Info
+//   ──────────────── (linha)
+//   🛒 Char Bazaar · 🏆 Top Players · 🌐 Status · 🔮 Imbuiments
+//   ────────────────
+//   📋 Respawn List · ⏳ Respawn
+//   ────────────────
+//   💀 Last Deaths · 🌍 Transferências · 🚫 Bans · ⚔️ War
+//   ────────────────
+//   *** NiideHelp RubinOT ***
+//   Friends · Enemys · 🎯 Hunted Tracker · Neutrals (juntos)
+//   ──────────────── (fecha a seção)
+//
+// ESTABILIDADE: este organizador é a ÚNICA autoridade de posição.
+// Bazaar/ensureInfoChannel/respawn-checker não reposicionam mais
+// canal existente (só criam no lugar aproximado) — antes cada
+// ciclo arrastava o seu canal pra baixo da âncora e a árvore
+// ficava mudando na foto. Aqui: idempotente, só edita o que
+// estiver fora do lugar; árvore certa = zero edição, zero log.
+// Friends/Enemys/Neutrals mantêm nome/contagem (lists.js manda);
+// cabeçalhos mantêm o nome (channels.js manda). Separadores:
+// reaproveita as linhas [*cspacer]▂ que já existem (renomeia pra
+// [*cspacerNN]─, número = nome único no TS3, visual = linha
+// cheia), cria a que faltar e apaga linha excedente sem filhos
+// (era a poluição: linha solta em lugar aleatório).
+const SEPARATOR_NAME = (n) => '[*cspacer' + String(n).padStart(2, '0') + ']─';
+const isSeparatorChannel = (channel) => {
+  const raw = getChannelName(channel).trim();
+  // [*cspacer]▂▂ / [cspacer]──── / [*cspacer01]─ : só linha, sem texto
+  return /^\[\*?[clr]spacer\d*\][\s▂─━\-_=·.]+$/i.test(raw);
+};
+const CHANNEL_TREE_ORDER = [
+  { label: 'NiideHelp TS BOT', match: (n) => n.includes('niidehelp ts bot') },
+  { label: 'Help channel', match: (n) => n === 'help channel', rename: '[cspacer]❓ Help channel', description: HELP_CHANNEL_DESCRIPTION },
+  { label: 'Daily Info', match: (n) => n === 'daily info', rename: '[cspacer]📅 Daily Info' },
+  { separator: 1, label: 'linha 1' },
+  { label: 'Char Bazaar', match: (n) => n.includes('bazaar') },
+  { label: 'Top Players', match: (n) => n === 'top players' },
+  { label: 'Status dos Mundos', match: (n) => n === 'status dos mundos' },
+  { label: 'Imbuiments', match: (n) => n.includes('imbuiment'), rename: '[cspacer]🔮 Imbuiments' },
+  { separator: 2, label: 'linha 2' },
+  { label: 'Respawn List', match: (n) => n === 'respawn list', rename: '[cspacer]📋 Respawn List' },
+  { label: 'Respawn', match: (n) => n === 'respawn', rename: '[cspacer]⏳ Respawn' },
+  { separator: 3, label: 'linha 3' },
+  { label: 'Last Deaths', match: (n) => n === 'last deaths' },
+  { label: 'Transferências', match: (n) => n.startsWith('transfer') },
+  { label: 'Bans', match: (n) => n === 'bans' },
+  { label: 'War', match: (n) => n === 'war' },
+  { label: 'EXP de Ontem', match: (n) => n === 'exp de ontem' },
+  { separator: 4, label: 'linha 4' },
+  { label: 'NiideHelp RubinOT', match: (n) => n.includes('niidehelp rubinot') },
+  { label: 'Friends', match: (n) => n.includes('friends') },
+  { label: 'Enemys', match: (n) => n.includes('enemys') },
+  { label: 'Hunted Tracker', match: (n) => n === 'hunted tracker' },
+  { label: 'Neutrals', match: (n) => n.includes('neutrals') },
+  { separator: 5, label: 'linha 5' },
+];
+
+let channelTreeRunning = false;
+const runChannelTreeCycle = async (teamspeak) => {
+  if (channelTreeRunning || !teamspeak) return;
+  channelTreeRunning = true;
+  try {
+    const channels = await teamspeak.channelList();
+    const usedCids = new Set();
+    // Pool de linhas que já existem, na ordem em que estão.
+    // Pool ordenado pela posição atual na árvore (segue a corrente
+    // channel_order a partir do topo) — a ordem do channelList
+    // sozinha não é confiável e fazia a atribuição oscilar.
+    const treePosition = new Map();
+    {
+      const byOrder = new Map();
+      for (const c of channels || []) {
+        const o = getChannelOrder(c);
+        if (!byOrder.has(o)) byOrder.set(o, []);
+        byOrder.get(o).push(c);
+      }
+      let pos = 0;
+      const walk = (order) => {
+        for (const c of byOrder.get(order) || []) {
+          const cid = getChannelCid(c);
+          if (!cid || treePosition.has(cid)) continue;
+          treePosition.set(cid, pos++);
+          walk(cid);
+        }
+      };
+      walk(0);
+    }
+    const separatorPool = (channels || [])
+      .filter((channel) => {
+        const cid = getChannelCid(channel);
+        return cid && isSeparatorChannel(channel);
+      })
+      .sort((a, b) => (treePosition.get(getChannelCid(a)) ?? 9999) - (treePosition.get(getChannelCid(b)) ?? 9999));
+    // A última linha existente fica reservada pro fechamento
+    // (linha 5): sala de voz ancorada nela continua abaixo da
+    // seção, não é arrastada pro meio da árvore.
+    const separatorNumbers = CHANNEL_TREE_ORDER.filter((e) => e.separator).map((e) => e.separator);
+    const separatorAssign = new Map();
+    if (separatorPool.length > 0) {
+      separatorAssign.set(separatorNumbers[separatorNumbers.length - 1], separatorPool[separatorPool.length - 1]);
+      const rest = separatorPool.slice(0, -1);
+      separatorNumbers.slice(0, -1).forEach((num, i) => { if (rest[i]) separatorAssign.set(num, rest[i]); });
+    }
+    let prevChannel = null;
+    let moved = 0;
+    for (let entry of CHANNEL_TREE_ORDER) {
+      let channel = null;
+      if (entry.separator) {
+        channel = separatorAssign.get(entry.separator) || null;
+        if (!channel && prevChannel) {
+          // Falta linha: cria já no lugar (permanente, só leitura).
+          try {
+            const created = await teamspeak.channelCreate(SEPARATOR_NAME(entry.separator), {
+              channel_flag_permanent: 1,
+              channel_maxclients: 0,
+              channel_flag_maxclients_unlimited: 0,
+              cpid: getChannelPid(prevChannel),
+              channel_order: getChannelCid(prevChannel),
+            });
+            const createdCid = getChannelCid(created);
+            if (createdCid) {
+              channel = { cid: createdCid, name: SEPARATOR_NAME(entry.separator), propcache: { cid: createdCid, channel_name: SEPARATOR_NAME(entry.separator), channel_pid: getChannelPid(prevChannel), channel_order: getChannelCid(prevChannel) } };
+              moved += 1;
+              console.log('[ARVORE] ' + entry.label + ' criada.');
+            }
+          } catch (error) {
+            console.error('[ARVORE] Não consegui criar ' + entry.label + ':', error.message || error);
+          }
+        }
+        if (!channel) continue;
+        entry = { ...entry, rename: SEPARATOR_NAME(entry.separator) };
+      } else {
+        const matches = (channels || []).filter((c) => {
+          const cid = getChannelCid(c);
+          return cid && !usedCids.has(cid) && !isSeparatorChannel(c)
+            && entry.match(normalizeChannelName(getChannelName(c)));
+        });
+        if (matches.length === 0) continue;
+        if (matches.length > 1) {
+          console.log('[ARVORE] ' + entry.label + ': ' + matches.length + ' canais com esse nome — usando o primeiro, duplicado fica onde está (apagar na mão).');
+        }
+        channel = matches[0];
+      }
+      const cid = getChannelCid(channel);
+      usedCids.add(cid);
+      const editParams = {};
+      if (entry.rename && getChannelName(channel) !== entry.rename) {
+        editParams.channel_name = entry.rename;
+      }
+      if (entry.description && lastDescriptionByCid.get(String(cid)) !== entry.description) {
+        const currentDescription = channel.propcache && channel.propcache.channel_description;
+        if (currentDescription !== entry.description) editParams.channel_description = entry.description;
+        else lastDescriptionByCid.set(String(cid), entry.description);
+      }
+      if (prevChannel) {
+        const prevCid = getChannelCid(prevChannel);
+        const prevPid = getChannelPid(prevChannel);
+        if (getChannelOrder(channel) !== prevCid || getChannelPid(channel) !== prevPid) {
+          editParams.channel_order = prevCid;
+          editParams.cpid = prevPid;
+        }
+      }
+      if (Object.keys(editParams).length > 0) {
+        await teamspeak.channelEdit(cid, editParams);
+        moved += 1;
+        console.log('[ARVORE] ' + entry.label + ' reposicionado na árvore.');
+        // Snapshot local acompanha a edição pra não reeditar à toa.
+        channel.name = entry.rename || getChannelName(channel);
+        if (channel.propcache) {
+          channel.propcache.channel_name = channel.name;
+          if (editParams.channel_description) lastDescriptionByCid.set(String(cid), editParams.channel_description);
+        if (editParams.channel_order !== undefined) channel.propcache.channel_order = editParams.channel_order;
+          if (editParams.cpid !== undefined) channel.propcache.channel_pid = editParams.cpid;
+        }
+      }
+      prevChannel = channel;
+    }
+    // Linha excedente (poluição antiga): apaga só se for linha pura
+    // e não tiver canal filho — nunca apaga canal com conteúdo.
+    for (const extra of separatorPool) {
+      const cid = getChannelCid(extra);
+      if (!cid || usedCids.has(cid)) continue;
+      const hasChild = (channels || []).some((c) => getChannelPid(c) === cid);
+      if (hasChild) continue;
+      try {
+        await teamspeak.channelDelete(cid, 0);
+        moved += 1;
+        console.log('[ARVORE] Linha excedente apagada (cid ' + cid + ').');
+      } catch (error) {
+        console.error('[ARVORE] Não consegui apagar linha excedente cid ' + cid + ':', error.message || error);
+      }
+    }
+    if (moved > 0) console.log('[ARVORE] Árvore arrumada: ' + moved + ' ajuste(s).');
+  } catch (error) {
+    console.error('[ARVORE] Erro arrumando a árvore:', error.message || error);
+  } finally {
+    channelTreeRunning = false;
+  }
 };
 
 /* ---------------- Top Players + Status dos Mundos ---------------- */
@@ -845,13 +1072,20 @@ const ensureInfoChannel = async (teamspeak, options) => {
     label,
     description,
     anchorNeedles,
+    anchorExactNeedles = [],
     anchorLabel,
     state,
+    subscribePower = INFO_CHANNEL_SUBSCRIBE_POWER,
+    forceDescriptionUpdate = false,
   } = options;
 
   const channels = await teamspeak.channelList();
   let anchorChannel = null;
-  for (const anchorNeedle of anchorNeedles) {
+  for (const anchorNeedle of anchorExactNeedles) {
+    anchorChannel = findChannelExactInList(channels, anchorNeedle);
+    if (anchorChannel) break;
+  }
+  for (const anchorNeedle of anchorChannel ? [] : anchorNeedles) {
     anchorChannel = findChannelInList(channels, anchorNeedle);
     if (anchorChannel) break;
   }
@@ -863,12 +1097,23 @@ const ensureInfoChannel = async (teamspeak, options) => {
   }
   if (anchorCid) state.anchorMissingLogged = false;
 
-  let channel = findChannelInList(channels, needle);
+  // Match EXATO primeiro (nome normalizado): "last deaths" não pode
+  // cair num canal parecido/duplicado e atualizar o canal errado
+  // enquanto o visível fica velho. Duplicado é logado com os cids.
+  const exactMatches = (channels || []).filter((c) =>
+    getChannelCid(c) && normalizeChannelName(getChannelName(c)) === normalizeChannelName(needle));
+  if (exactMatches.length > 1 && !state.duplicateLogged) {
+    state.duplicateLogged = true;
+    console.log('[EXTRAS] Canal ' + label + ': ' + exactMatches.length + ' canais com esse nome (cids '
+      + exactMatches.map((c) => getChannelCid(c)).join(', ') + ') — usando o primeiro; apagar o duplicado na mão.');
+  }
+  let channel = exactMatches[0] || findChannelInList(channels, needle);
 
   if (!channel) {
-    // Cria 1x por boot, já na posição certa e com a proteção dos
-    // canais de informação (subscribe 10 + join 99). Se falhar
-    // (permissão), loga e só tenta de novo no próximo restart.
+    // Cria 1x por boot, já na posição certa. Proteção (subscribe/
+    // join) é permissão, aplicada depois via channelSetPerm. Se a
+    // criação falhar (permissão), loga e só tenta de novo no
+    // próximo restart.
     if (state.createAttempted) {
       if (!state.missingLogged) {
         state.missingLogged = true;
@@ -878,21 +1123,22 @@ const ensureInfoChannel = async (teamspeak, options) => {
     }
     state.createAttempted = true;
     try {
-      await teamspeak.channelCreate(channelName, {
+      const created = await teamspeak.channelCreate(channelName, {
         channel_flag_permanent: 1,
         channel_maxclients: 0,
         channel_flag_maxclients_unlimited: 0,
-        channel_needed_subscribe_power: INFO_CHANNEL_SUBSCRIBE_POWER,
-        channel_needed_join_power: INFO_CHANNEL_JOIN_POWER,
         channel_description: description,
         ...(anchorCid ? { cpid: anchorPid, channel_order: anchorCid } : {}),
       });
-      console.log('[EXTRAS] Canal ' + label + ' criado: ' + channelName + (anchorCid ? ' (logo abaixo do ' + anchorLabel + ')' : ''));
-      channel = await findChannelByName(teamspeak, needle);
-      if (channel && getChannelCid(channel)) {
-        lastDescriptionByCid.set(String(getChannelCid(channel)), description);
+      channel = getChannelCid(created) ? created : await findChannelByName(teamspeak, needle);
+      const createdCid = getChannelCid(channel);
+      console.log('[EXTRAS] Canal ' + label + ' criado: ' + channelName + ' (cid ' + createdCid + ')'
+        + (anchorCid ? ' (logo abaixo do ' + anchorLabel + ')' : ''));
+      if (createdCid) {
+        lastDescriptionByCid.set(String(createdCid), description);
+        await applyChannelProtection(teamspeak, channel, subscribePower, label);
       }
-      return true;
+      return { ok: true, cid: createdCid, created: true, edited: true, descriptionBytes: Buffer.byteLength(description || '', 'utf8') };
     } catch (error) {
       console.error(`[EXTRAS] Não consegui criar o canal ${label}:`, error.message || error);
       return false;
@@ -904,35 +1150,28 @@ const ensureInfoChannel = async (teamspeak, options) => {
   const cid = getChannelCid(channel);
   if (!cid) return false;
   const editParams = {};
-  if (lastDescriptionByCid.get(String(cid)) !== description) {
+  if (getChannelName(channel) !== channelName) editParams.channel_name = channelName;
+  // Descrição: compara com o cache E com o que o TS3 expôs no
+  // propcache — se o canal real estiver diferente do cache (edit
+  // anterior recusado, edição manual), força a atualização.
+  const currentDescription = channel.channel_description
+    || (channel.propcache && channel.propcache.channel_description) || '';
+  if (forceDescriptionUpdate || lastDescriptionByCid.get(String(cid)) !== description || currentDescription !== description) {
     editParams.channel_description = description;
   }
-  const needsMove = anchorCid > 0 && (getChannelOrder(channel) !== anchorCid || getChannelPid(channel) !== anchorPid);
-  if (needsMove) {
-    editParams.channel_order = anchorCid;
-    editParams.cpid = anchorPid;
-  }
-  // Proteção: só corrige se o TS3 expôs os valores atuais e eles
-  // estão diferentes — sem leitura confiável, não edita no escuro
-  // a cada ciclo. Canal criado pelo bot já nasce certo.
-  const propcache = channel.propcache || {};
-  const currentSubscribe = Number(propcache.channel_needed_subscribe_power);
-  const currentJoin = Number(propcache.channel_needed_join_power);
-  if (Number.isFinite(currentSubscribe) && currentSubscribe !== INFO_CHANNEL_SUBSCRIBE_POWER) {
-    editParams.channel_needed_subscribe_power = INFO_CHANNEL_SUBSCRIBE_POWER;
-  }
-  if (Number.isFinite(currentJoin) && currentJoin !== INFO_CHANNEL_JOIN_POWER) {
-    editParams.channel_needed_join_power = INFO_CHANNEL_JOIN_POWER;
-  }
+  // Sem reposicionar aqui: posição é só do organizador da árvore
+  // (runChannelTreeCycle), senão os ciclos brigam e a árvore muda
+  // sozinha. Âncora acima serve só pra canal novo nascer no lugar.
+  // Proteção vai SEPARADA (channelSetPerm), nunca no mesmo
+  // channelEdit da descrição — ver applyChannelProtection.
+  let edited = false;
   if (Object.keys(editParams).length > 0) {
     await teamspeak.channelEdit(cid, editParams);
+    edited = true;
     if (editParams.channel_description) lastDescriptionByCid.set(String(cid), description);
-    if (needsMove) console.log(`[EXTRAS] Canal ${label} movido pra logo abaixo do ${anchorLabel}.`);
-    if (editParams.channel_needed_subscribe_power !== undefined || editParams.channel_needed_join_power !== undefined) {
-      console.log(`[EXTRAS] Canal ${label}: proteção ajustada (subscribe ${INFO_CHANNEL_SUBSCRIBE_POWER}, join ${INFO_CHANNEL_JOIN_POWER}).`);
-    }
   }
-  return true;
+  await applyChannelProtection(teamspeak, channel, subscribePower, label);
+  return { ok: true, cid, created: false, edited, descriptionBytes: Buffer.byteLength(description || '', 'utf8') };
 };
 
 // Vocação do highscores vem NUMÉRICA. Promovidas confirmadas em
@@ -1168,7 +1407,7 @@ const buildTopPlayersDescription = (highscoresResult = {}, monitoredMap = null) 
       const vocationName = highscoreVocationName(player.vocation);
       const vocationLabel = vocationName !== family.title ? ' ' + vocationName : '';
       const rankLabel = rank > 0 ? ` — rank geral #${formatNumberBR(rank)}` : '';
-      sections += `${index + 1}. ${medal}[b]${sanitize(player.name)}[/b]${marker} — ${levelLabel}${vocationLabel} — exp ${formatNumberBR(player.value)}${rankLabel}\n`;
+      sections += `${index + 1}. ${medal}[b]${sanitize(player.name)}[/b]${marker} — ${levelLabel}${vocationLabel} — exp ${formatExpShort(player.value)}${rankLabel}\n`;
     });
   }
 
@@ -1680,6 +1919,766 @@ const checkTransferAlerts = async (teamspeak, transfers, state, monitoredMap) =>
   return { ...state, transfersAlertedKeys: [...new Set(nextSeen)] };
 };
 
+
+/* ---------------- canais portados do SPK ---------------- */
+// Last Deaths / Hunted / Transferências / Bans / War: mesmo desenho
+// do SPK (canal, ícone no nome, subscribe 20 nos sensíveis), dados da
+// API do Rubinot. Sem WhatsApp/portal.
+
+const monitoredTag = (monitoredMap, name) => {
+  const m = monitoredMap && monitoredMap.get(String(name || '').toLowerCase());
+  return m ? (m.type === 'enemy' ? ' ⚔️' : ' 💚') : '';
+};
+
+export const formatCaptureLatency = (sec) => {
+  if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) return '';
+  const total = Math.max(0, Math.round(Number(sec)));
+  if (total < 60) return '[' + total + 's] ';
+  return '[' + Math.floor(total / 60) + 'min' + String(total % 60).padStart(2, '0') + 's] ';
+};
+const deathKey = (d) => [String(d.victim || '').toLowerCase(), String(d.time || ''), String(d.killed_by || '').toLowerCase(), String(d.level || '')].join('|');
+// Carimba a PRIMEIRA vez que o bot viu cada morte (persistido no
+// Mongo): [Xs] = morte -> captura, igual SPK. Mortes já existentes
+// no primeiro boot são baseline e ficam sem colchete (não inventa).
+const stampDeaths = async (deaths, now = moment()) => {
+  const coll = getStateCollection();
+  if (lastDeathsSeen === null) {
+    lastDeathsSeen = new Map();
+    if (coll) {
+      try {
+        const doc = await coll.findOne({ key: 'last-deaths-latency' });
+        if (doc && doc.entries) {
+          for (const [k, v] of Object.entries(doc.entries)) lastDeathsSeen.set(k, v);
+          lastDeathsBaselineDone = true;
+        }
+      } catch (e) { console.error('[LAST DEATHS] Erro lendo latências:', e.message || e); }
+    }
+  }
+  let changed = false;
+  const enriched = (deaths || []).map((d) => {
+    if (!d || !d.victim) return d;
+    const key = deathKey(d);
+    if (!lastDeathsSeen.has(key)) {
+      const t = parseDateValue(d.time);
+      const latencySec = lastDeathsBaselineDone && t
+        ? Math.max(0, Math.round((now.valueOf() - t.valueOf()) / 1000)) : null;
+      lastDeathsSeen.set(key, { detectedAt: now.toISOString(), latencySec });
+      changed = true;
+      if (latencySec !== null && latencySec <= 180) console.log('[LAST DEATHS] ' + formatCaptureLatency(latencySec).trim() + ' ' + d.victim + ' ' + (Number(d.level) || '?') + ' — ' + (d.killed_by || 'unknown'));
+    }
+    const seen = lastDeathsSeen.get(key);
+    return { ...d, detectedAt: seen.detectedAt, latencySec: seen.latencySec };
+  });
+  if (!lastDeathsBaselineDone) { lastDeathsBaselineDone = true; changed = true; }
+  if (changed && coll) {
+    // Poda: só mortes de ~2 dias pra trás.
+    const cutoff = now.clone().subtract(2, 'days').valueOf();
+    for (const [k, v] of lastDeathsSeen) {
+      const t = Number(k.split('|')[1]);
+      if (Number.isFinite(t) && t > 0 && (t > 100000000000 ? t : t * 1000) < cutoff) lastDeathsSeen.delete(k);
+    }
+    try {
+      await coll.updateOne({ key: 'last-deaths-latency' },
+        { $set: { key: 'last-deaths-latency', entries: Object.fromEntries(lastDeathsSeen), updatedAt: new Date() } },
+        { upsert: true });
+    } catch (e) { console.error('[LAST DEATHS] Erro salvando latências:', e.message || e); }
+  }
+  return enriched;
+};
+
+
+// A API /api/deaths é GLOBAL (todos os mundos): a página 1 tem só
+// as 50 mortes mais recentes de todos os servidores. Em 2026-12-14
+// 09:15 só 1 era do Infernum, então filtrar só a página 1 fazia o
+// canal mostrar 1 PvP / 0 PvE e perder as mortes anteriores.
+// Correção: backfill das páginas disponíveis no boot + feed
+// persistido no Mongo acumulando só mortes do mundo desde o SS.
+// O ciclo de 15s lê a página 1 e mescla; nunca encolhe o feed.
+const LAST_DEATHS_MAX_PAGES = 6;
+const LAST_DEATHS_FEED_MAX = 1000;
+
+const currentServerSaveStart = (now = moment()) => getNextServerSaveMoment(now).clone().subtract(1, 'day');
+
+const isWorldDeath = (d) => {
+  const w = pick(d, ['world', 'worldName', 'world_name']);
+  return !w || String(w).toLowerCase() === WORLD.toLowerCase();
+};
+
+const loadLastDeathsFeed = async (now = moment()) => {
+  const ssStart = currentServerSaveStart(now);
+  const cycleStart = ssStart.toISOString();
+  if (lastDeathsFeed !== null && lastDeathsFeedCycleStart === cycleStart) return ssStart;
+  lastDeathsFeed = new Map();
+  lastDeathsFeedCycleStart = cycleStart;
+  lastDeathsBackfillDone = false;
+  const coll = getStateCollection();
+  if (coll) {
+    try {
+      const doc = await coll.findOne({ key: 'last-deaths-feed' });
+      if (doc && doc.cycleStart === cycleStart && Array.isArray(doc.deaths)) {
+        for (const d of doc.deaths) {
+          if (d && d.victim && isWorldDeath(d)) lastDeathsFeed.set(deathKey(d), d);
+        }
+        lastDeathsBackfillDone = Boolean(doc.backfillDone);
+      }
+    } catch (e) { console.error('[LAST DEATHS] Erro lendo feed acumulado:', e.message || e); }
+  }
+  return ssStart;
+};
+
+const persistLastDeathsFeed = async () => {
+  const coll = getStateCollection();
+  if (!coll || lastDeathsFeed === null) return;
+  const deaths = [...lastDeathsFeed.values()]
+    .sort((a, b) => (parseDateValue(b.time)?.valueOf() || 0) - (parseDateValue(a.time)?.valueOf() || 0))
+    .slice(0, LAST_DEATHS_FEED_MAX);
+  lastDeathsFeed = new Map(deaths.map((d) => [deathKey(d), d]));
+  try {
+    await coll.updateOne({ key: 'last-deaths-feed' },
+      { $set: { key: 'last-deaths-feed', cycleStart: lastDeathsFeedCycleStart, backfillDone: lastDeathsBackfillDone, deaths, updatedAt: new Date() } },
+      { upsert: true });
+  } catch (e) { console.error('[LAST DEATHS] Erro salvando feed acumulado:', e.message || e); }
+};
+
+const fetchLastDeathsFeed = async () => {
+  if (lastDeathsFetchPromise) return lastDeathsFetchPromise;
+  lastDeathsFetchPromise = (async () => {
+    const now = moment();
+    const ssStart = await loadLastDeathsFeed(now);
+    const pagesToFetch = lastDeathsBackfillDone ? 1 : LAST_DEATHS_MAX_PAGES;
+    let rawCount = 0;
+    let worldCount = 0;
+    let newCount = 0;
+    let pagesFetched = 0;
+    let apiFailed = false;
+
+    for (let page = 1; page <= pagesToFetch; page++) {
+      const deaths = await tibiaAPI.getGlobalDeaths(page);
+      if (!Array.isArray(deaths) || deaths.length === 0) {
+        if (page === 1) apiFailed = true;
+        break;
+      }
+      pagesFetched += 1;
+      rawCount += deaths.length;
+      const worldDeaths = deaths.filter((d) => d && d.victim && isWorldDeath(d)
+        && (!parseDateValue(d.time) || parseDateValue(d.time).isSameOrAfter(ssStart)));
+      worldCount += worldDeaths.length;
+
+      // Carimba só o que é novo. Backfill histórico entra sem [Xs]
+      // (não inventa captura); morte fresca da página 1 carimba.
+      const fresh = worldDeaths.filter((d) => !lastDeathsFeed.has(deathKey(d)));
+      if (fresh.length) {
+        const stamped = await stampDeaths(fresh, now);
+        for (const d of stamped) {
+          const t = parseDateValue(d.time);
+          const ageSec = t ? Math.max(0, Math.round((now.valueOf() - t.valueOf()) / 1000)) : null;
+          const latencySec = page === 1 && ageSec !== null && ageSec <= 180 ? d.latencySec : null;
+          lastDeathsFeed.set(deathKey(d), { ...d, latencySec });
+          newCount += 1;
+        }
+      }
+      if (deaths.length < 50) break;
+    }
+
+    if (!apiFailed && pagesToFetch > 1) lastDeathsBackfillDone = true;
+    // Poda só o que ficou antes do SS atual; nunca encolhe por
+    // página global ter empurrado morte do Infernum pra fora.
+    for (const [key, d] of lastDeathsFeed) {
+      const t = parseDateValue(d.time);
+      if (t && t.isBefore(ssStart)) lastDeathsFeed.delete(key);
+    }
+    await persistLastDeathsFeed();
+    const feed = [...lastDeathsFeed.values()]
+      .sort((a, b) => (parseDateValue(b.time)?.valueOf() || 0) - (parseDateValue(a.time)?.valueOf() || 0));
+    const pvp = feed.filter((d) => d.is_player).length;
+    console.log('[LAST DEATHS] API global: ' + rawCount + ' mortes em ' + pagesFetched + ' página(s), '
+      + worldCount + ' do ' + WORLD + ' na leitura, +' + newCount + ' novas; feed desde o SS: '
+      + feed.length + ' (PvP ' + pvp + ' / PvE ' + (feed.length - pvp) + ')'
+      + (apiFailed ? ' — API falhou, mantendo feed acumulado' : '') + '.');
+    return feed;
+  })();
+  try { return await lastDeathsFetchPromise; }
+  finally { lastDeathsFetchPromise = null; }
+};
+
+const normalizeGuildName = (value) => {
+  const raw = typeof value === 'string' ? value : (value && (value.name || value.guildName || value.guild_name)) || '';
+  const clean = sanitize(raw).trim();
+  if (!clean || /^(null|undefined|none|sem guild)$/i.test(clean)) return '';
+  const ranked = clean.match(/^(?:leader|vice leader|member|recruit|elder|founder|owner) of the (.+)$/i);
+  return ranked ? ranked[1].trim() : clean;
+};
+
+const deathVocation = (d, monitoredMap) => {
+  const monitored = monitoredMap && monitoredMap.get(String(d.victim || '').toLowerCase());
+  const raw = pick(d, ['vocation', 'victim_vocation', 'victimVocation', 'characterVocation', 'playerVocation'])
+    || (monitored && monitored.vocation) || '';
+  if (!raw || /^none$/i.test(String(raw).trim())) return '';
+  const vocation = highscoreVocationName(raw);
+  return vocation === 'Sem vocação' ? '' : vocation;
+};
+
+const deathGuild = (d, monitoredMap) => {
+  const monitored = monitoredMap && monitoredMap.get(String(d.victim || '').toLowerCase());
+  return normalizeGuildName(pick(d, ['guild', 'victim_guild', 'victimGuild', 'guildName', 'guild_name']))
+    || normalizeGuildName(monitored && (monitored.actualGuild || monitored.guildName));
+};
+
+const selectDisplayedDeaths = (deaths, now = moment()) => {
+  const ssStart = getNextServerSaveMoment(now).clone().subtract(1, 'day');
+  const list = (deaths || []).filter((d) => {
+    if (!d || !d.victim) return false;
+    const w = pick(d, ['world', 'worldName', 'world_name']);
+    if (w && String(w).toLowerCase() !== WORLD.toLowerCase()) return false;
+    const t = parseDateValue(d.time);
+    return !t || t.isSameOrAfter(ssStart);
+  });
+  list.sort((a, b) => (parseDateValue(b.time)?.valueOf() || 0) - (parseDateValue(a.time)?.valueOf() || 0));
+  return {
+    list,
+    pvp: list.filter((d) => d.is_player),
+    pve: list.filter((d) => !d.is_player),
+  };
+};
+
+// A API de mortes traz vítima/level/killer, mas nem sempre vocação
+// e guild. Completa SÓ as mortes exibidas (25 PvP + 25 PvE), com
+// cache por personagem e teto de consultas por ciclo pra não
+// segurar o ciclo de 15s nem a fila da API. O carimbo [Xs] já foi
+// feito antes (stampDeaths), então enriquecer não mexe na latência.
+export const enrichDeaths = async (deaths, monitoredMap, now = moment(), maxLookups = 4) => {
+  const { pvp, pve } = selectDisplayedDeaths(deaths, now);
+  const displayed = [...pvp.slice(0, LAST_DEATHS_PER_SECTION), ...pve.slice(0, LAST_DEATHS_PER_SECTION)];
+  const infoByName = new Map();
+  for (const d of displayed) {
+    const key = String(d.victim).toLowerCase();
+    const cached = deathCharacterCache.get(key);
+    const current = infoByName.get(key) || { vocation: '', guild: '', complete: false };
+    infoByName.set(key, {
+      vocation: current.vocation || deathVocation(d, monitoredMap) || (cached && cached.vocation) || '',
+      guild: current.guild || deathGuild(d, monitoredMap) || (cached && cached.guild) || '',
+      complete: current.complete || Boolean(cached && cached.complete),
+    });
+  }
+
+  let lookups = 0;
+  for (const d of displayed) {
+    if (lookups >= maxLookups) break;
+    const key = String(d.victim).toLowerCase();
+    const info = infoByName.get(key);
+    if (!info || (info.vocation && (info.guild || info.complete))) continue;
+    const cached = deathCharacterCache.get(key);
+    if (cached && !cached.complete && Date.now() - cached.checkedAt < 600000) continue;
+    lookups += 1;
+    let found = null;
+    try {
+      const result = typeof tibiaAPI.getCharacterInformation === 'function'
+        ? await tibiaAPI.getCharacterInformation(d.victim)
+        : null;
+      const charInfo = (result && result.info) || result || {};
+      const vocation = charInfo.vocation && !/^none$/i.test(String(charInfo.vocation).trim())
+        ? highscoreVocationName(charInfo.vocation) : '';
+      const world = String(charInfo.world || '').trim();
+      if (Number(charInfo.level) > 0 && vocation && vocation !== 'Sem vocação'
+        && (!world || world.toLowerCase() === WORLD.toLowerCase())) {
+        found = { vocation, guild: normalizeGuildName(charInfo.guild), complete: true, checkedAt: Date.now() };
+      }
+    } catch (e) { /* morte continua com o que já tinha; tenta de novo em 10 min */ }
+    const entry = found || { vocation: info.vocation || '', guild: info.guild || '', complete: false, checkedAt: Date.now() };
+    deathCharacterCache.set(key, entry);
+    infoByName.set(key, {
+      vocation: entry.vocation || info.vocation || '',
+      guild: entry.guild || info.guild || '',
+      complete: Boolean(entry.complete),
+    });
+  }
+  while (deathCharacterCache.size > 500) {
+    deathCharacterCache.delete(deathCharacterCache.keys().next().value);
+  }
+
+  return (deaths || []).map((d) => {
+    if (!d || !d.victim) return d;
+    const info = infoByName.get(String(d.victim).toLowerCase());
+    return {
+      ...d,
+      vocation: (info && info.vocation) || deathVocation(d, monitoredMap) || d.vocation || '',
+      guild: (info && info.guild) || deathGuild(d, monitoredMap) || d.guild || '',
+    };
+  });
+};
+
+export const buildLastDeathsDescription = (deaths, monitoredMap, now = moment()) => {
+  const { pvp, pve } = selectDisplayedDeaths(deaths, now);
+  const line = (d) => {
+    const t = parseDateValue(d.time);
+    const hora = t ? t.format('HH:mm:ss') : '--:--:--';
+    const killer = sanitize(d.killed_by || 'unknown');
+    const extra = d.mostdamage_by && d.mostdamage_by !== d.killed_by ? ' + ' + sanitize(d.mostdamage_by) : '';
+    const vocation = deathVocation(d, monitoredMap);
+    const guild = deathGuild(d, monitoredMap);
+    return `• ${formatCaptureLatency(d.latencySec)}[${hora}] [b]${sanitize(d.victim)}[/b]${monitoredTag(monitoredMap, d.victim)} lvl ${Number(d.level) || '?'}${vocation ? ' ' + vocation : ''}${guild ? ' (' + guild + ')' : ''} — ${killer}${extra}`;
+  };
+  // Últimas 25 de cada. Com 800 online a API traz morte sem parar,
+  // mas a descrição fica limitada e segura: se nomes/guilds longos
+  // passarem do teto, corta as mais antigas exibidas até caber.
+  let pvpShown = pvp.slice(0, LAST_DEATHS_PER_SECTION);
+  let pveShown = pve.slice(0, LAST_DEATHS_PER_SECTION);
+  const build = () => {
+    let desc = `${prefixoNatal()}💀 [b]LAST DEATHS — ${WORLD}[/b]\n━━━━━━━━━━━━━━━━━━\n`;
+    desc += `⚔️ [b]PvP — últimas ${pvpShown.length} de ${pvp.length} desde o server save[/b]\n` + (pvpShown.map(line).join('\n') || 'Nenhuma morte PvP desde o server save.') + '\n\n';
+    desc += `🐉 [b]PvE — últimas ${pveShown.length} de ${pve.length} desde o server save[/b]\n` + (pveShown.map(line).join('\n') || 'Nenhuma morte PvE desde o server save.');
+    desc += `\n\n[Xs] = tempo de captura (morte → bot viu) • 💚 friend • ⚔️ enemy • reseta no server save (10:00)\nAtualizado ${now.format('DD/MM HH:mm:ss')} • a cada 15s`;
+    return desc;
+  };
+  let desc = build();
+  while (Buffer.byteLength(desc, 'utf8') > LAST_DEATHS_MAX_DESCRIPTION_BYTES && (pvpShown.length > 1 || pveShown.length > 1)) {
+    if (pveShown.length >= pvpShown.length && pveShown.length > 1) pveShown = pveShown.slice(0, -1);
+    else if (pvpShown.length > 1) pvpShown = pvpShown.slice(0, -1);
+    else pveShown = pveShown.slice(0, -1);
+    desc = build();
+  }
+  return desc;
+};
+
+export const buildTransfersDescription = (transfers, monitoredMap, now = moment()) => {
+  const chegou = []; const saiu = [];
+  for (const tr of transfers || []) {
+    const name = itemCharName(tr); if (!name) continue;
+    const from = pick(tr, ['fromWorld', 'worldFrom', 'origin', 'sourceWorld', 'from']) || '';
+    const to = pick(tr, ['toWorld', 'worldTo', 'destination', 'targetWorld', 'to']) || '';
+    const date = parseDateValue(pick(tr, ['date', 'createdAt', 'time', 'transferredAt']));
+    if (date && now.diff(date, 'days') > 30) continue;
+    const novo = date && now.diff(date, 'hours') < 48 ? ' 🆕' : '';
+    const lvl = Number(tr.level) || 0;
+    const base = `• [b]${sanitize(name)}[/b]${monitoredTag(monitoredMap, name)}${lvl ? ' ' + lvl : ''} — ${sanitize(from) || '?'} ➜ ${sanitize(to) || '?'}${date ? ' (' + date.format('DD/MM') + ')' : ''}${novo}`;
+    if (String(to).toLowerCase() === WORLD.toLowerCase()) chegou.push(base);
+    else if (String(from).toLowerCase() === WORLD.toLowerCase()) saiu.push(base);
+  }
+  let desc = `${prefixoNatal()}🌍 [b]TRANSFERÊNCIAS — ${WORLD} (30 dias)[/b]\n━━━━━━━━━━━━━━━━━━\n`;
+  desc += `📥 [b]Chegaram (${chegou.length})[/b]\n` + (chegou.slice(0, 15).join('\n') || 'Ninguém nos últimos 30 dias.') + '\n\n';
+  desc += `📤 [b]Saíram (${saiu.length})[/b]\n` + (saiu.slice(0, 15).join('\n') || 'Ninguém nos últimos 30 dias.');
+  desc += `\n\n💚 friend • ⚔️ enemy • 🆕 últimas 48h\nAtualizado ${now.format('DD/MM HH:mm:ss')} • a cada 10 min`;
+  return desc;
+};
+
+export const buildBansDescription = (bans, monitoredMap, now = moment()) => {
+  const lines = [];
+  for (const ban of bans || []) {
+    const name = itemCharName(ban); if (!name) continue;
+    const monitored = monitoredMap && monitoredMap.get(String(name).toLowerCase());
+    const level = Number(pick(ban, ['level', 'characterLevel', 'playerLevel']) || (monitored && monitored.level)) || 0;
+    const rawVocation = pick(ban, ['vocation', 'characterVocation', 'playerVocation']) || (monitored && monitored.vocation) || '';
+    const vocation = rawVocation ? highscoreVocationName(rawVocation) : '';
+    const charLabel = [level ? 'lvl ' + formatNumberBR(level) : '', vocation].filter(Boolean).join(' ');
+    const reason = sanitize(pick(ban, ['reason', 'rule', 'description']) || '');
+    const date = parseDateValue(pick(ban, ['date', 'createdAt', 'bannedAt', 'time']));
+    const permanent = Boolean(pick(ban, ['permanent', 'isPermanent']));
+    const expires = parseDateValue(pick(ban, ['expiresAt', 'expiration', 'endDate', 'until']));
+    lines.push(`• [b]${sanitize(name)}[/b]${monitoredTag(monitoredMap, name)}${charLabel ? ' — ' + charLabel : ''}${date ? ' (' + date.format('DD/MM HH:mm') + ')' : ''} — ${permanent ? 'PERMANENTE' : expires ? 'até ' + expires.format('DD/MM HH:mm') : 'duração não informada'}${reason ? ' • ' + reason : ''}`);
+    if (lines.length >= 25) break;
+  }
+  return `${prefixoNatal()}🚫 [b]BANS RECENTES — RUBINOT[/b]\n━━━━━━━━━━━━━━━━━━\n` +
+    (lines.join('\n') || 'Nenhum ban recente na API.') +
+    `\n\n💚 friend • ⚔️ enemy\nAtualizado ${now.format('DD/MM HH:mm:ss')} • a cada 10 min`;
+};
+
+// A API de bans nem sempre traz vocação/level: completa só os 25
+// exibidos, sequencial e com cache no boot (1 consulta por nome).
+const enrichBans = async (bans, monitoredMap) => {
+  const enriched = [];
+  for (const ban of (bans || []).slice(0, 25)) {
+    const name = itemCharName(ban);
+    if (!name) { enriched.push(ban); continue; }
+    const monitored = monitoredMap && monitoredMap.get(String(name).toLowerCase());
+    const hasLevel = Number(pick(ban, ['level', 'characterLevel', 'playerLevel']) || (monitored && monitored.level)) > 0;
+    const hasVocation = Boolean(pick(ban, ['vocation', 'characterVocation', 'playerVocation']) || (monitored && monitored.vocation));
+    if (hasLevel && hasVocation) { enriched.push(ban); continue; }
+    const key = String(name).toLowerCase();
+    if (!banCharacterCache.has(key)) {
+      let found = null;
+      try {
+        const validation = await tibiaAPI.getCharacterValidation(name);
+        if (validation && validation.exists) found = { level: validation.level, vocation: validation.vocation };
+      } catch (e) { /* ban continua sem completar nesta rodada */ }
+      banCharacterCache.set(key, found);
+    }
+    const found = banCharacterCache.get(key);
+    enriched.push(found ? { ...ban, level: ban.level || found.level, vocation: ban.vocation || found.vocation } : ban);
+  }
+  return enriched;
+};
+
+export const buildHuntedDescription = (hunted, events, now = moment()) => {
+  const list = hunted || [];
+  const online = list.filter((h) => h.online);
+  const offline = list.filter((h) => !h.online);
+  let desc = `${prefixoNatal()}🎯 [b]HUNTED TRACKER — ${WORLD}[/b]\n━━━━━━━━━━━━━━━━━━\n`;
+  desc += `[i]Inimigos monitorados: quem tá online, há quanto tempo, último visto, histórico e exiva.[/i]\n\n`;
+  desc += `⚔️ [b]ONLINE AGORA (${online.length}/${list.length})[/b]\n`;
+  desc += online.length ? online.map((h) =>
+    `${h.isFocus ? '🎯' : '⚔️'} [b]${sanitize(h.name)}[/b] — ${Number(h.level) || '?'} ${sanitize(h.vocation || '')}${h.guild ? ' (' + sanitize(h.guild) + ')' : ''} • online há ${h.onlineLabel || '0m'} • 💀 ${h.deaths || 0} mortes / ⚔️ ${h.kills || 0} kills\n  exiva "${sanitize(h.name)}"`).join('\n')
+    : 'Nenhum inimigo online agora.';
+  desc += `\n\n💤 [b]OFFLINE — ÚLTIMO VISTO[/b]\n`;
+  desc += offline.length ? offline.slice(0, 15).map((h) =>
+    `• ${sanitize(h.name)}${h.level ? ' — ' + h.level + ' ' + sanitize(h.vocation || '') : ''} • último visto ${h.lastSeenLabel || '—'}${h.lastDeathLabel ? ' • última morte ' + h.lastDeathLabel : ''}`).join('\n')
+    : 'Todos os inimigos online.';
+  if (events && events.length) {
+    desc += `\n\n🕐 [b]ÚLTIMOS MOVIMENTOS[/b]\n` + events.slice(0, 10).map((e) =>
+      `• ${e.atLabel} — ${sanitize(e.name)} ${e.kind === 'online' ? '🟢 logou' : e.kind === 'masslog' ? '🚨 MASSLOG' : '⚪ deslogou'}`).join('\n');
+  }
+  desc += `\n\nMasslog (5+ inimigos logando juntos) gera poke.\nAtualizado ${now.format('DD/MM HH:mm:ss')} • a cada 1 min`;
+  return desc;
+};
+
+export const buildWarDescription = (events, now = moment()) => {
+  const ssStart = getNextServerSaveMoment(now).clone().subtract(1, 'day');
+  const monthStart = now.clone().startOf('month');
+  const count = (from) => {
+    let friend = 0; let enemy = 0;
+    for (const e of events || []) {
+      const t = moment(e.time); if (!t.isValid() || t.isBefore(from)) continue;
+      if (e.type === 'friend') friend++; else if (e.type === 'enemy') enemy++;
+    }
+    return { friend, enemy };
+  };
+  const hoje = count(ssStart); const mes = count(monthStart);
+  const ultimas = (events || []).slice(0, 10).map((e) => {
+    const t = moment(e.time);
+    const killers = (e.killers || []).map((k) => sanitize(k.name || k)).filter(Boolean).join(', ');
+    return `• [${t.isValid() ? t.format('DD/MM HH:mm:ss') : '--'}] ${e.type === 'enemy' ? '⚔️' : '💚'} [b]${sanitize(e.characterName)}[/b] ${Number(e.level) || '?'}${killers ? ' — ' + killers : ''}`;
+  });
+  return `${prefixoNatal()}⚔️ [b]WAR — ${WORLD}[/b]\n━━━━━━━━━━━━━━━━━━\n` +
+    `Hoje (desde o SS): 💚 friends mortos [b]${hoje.friend}[/b] • ⚔️ enemys mortos [b]${hoje.enemy}[/b]\n` +
+    `Este mês: 💚 [b]${mes.friend}[/b] • ⚔️ [b]${mes.enemy}[/b]\n\n` +
+    `[b]Últimas mortes monitoradas[/b]\n` + (ultimas.join('\n') || 'Nenhuma ainda.') +
+    `\n\nAtualizado ${now.format('DD/MM HH:mm:ss')} • a cada 10 min`;
+};
+
+
+/* ---------------- EXP de ontem (snapshot diário) ---------------- */
+// Snapshot nosso (igual SPK): 1x por ciclo de server save, lê o
+// highscores do Infernum até achar todos friend/enemy (páginas
+// sequenciais, teto defensivo) e guarda no Mongo. Comparando o
+// snapshot do ciclo atual com o anterior sai a EXP feita/perdida
+// no dia anterior — alimenta o canal 📈 EXP de Ontem E o cache
+// global.dailyExpCache que as listas Friends/Enemys já leem.
+// Primeiro snapshot é baseline: sem anterior, não inventa diff.
+const getExpCycleDateKey = (now = moment()) => {
+  const parts = getSaoPauloParts(now.toDate());
+  const base = new Date(Date.UTC(parts.year, parts.month - 1, parts.day - (parts.hour < 10 ? 1 : 0)));
+  return base.toISOString().slice(0, 10);
+};
+
+const formatExpDiffLabel = (diff) => {
+  const value = Number(diff) || 0;
+  return (value > 0 ? '+' : '') + formatExpShort(value);
+};
+
+export const buildExpDescription = (expState, monitoredMap, now = moment()) => {
+  const days = (expState && expState.days) || {};
+  const dateKeys = Object.keys(days).sort();
+  const latestKey = dateKeys[dateKeys.length - 1] || null;
+  const previousKey = dateKeys.length > 1 ? dateKeys[dateKeys.length - 2] : null;
+  let desc = `${prefixoNatal()}📈 [b]EXP DE ONTEM — ${WORLD}[/b]\n━━━━━━━━━━━━━━━━━━\n`;
+  if (!latestKey) {
+    return desc + 'Coletando o primeiro snapshot de EXP dos friend/enemy…\n' +
+      `\nAtualizado ${now.format('DD/MM HH:mm:ss')} • snapshot 1x/dia pós server save`;
+  }
+  const latest = days[latestKey] || {};
+  const previous = previousKey ? (days[previousKey] || {}) : null;
+  desc += previous
+    ? `[i]EXP feita/perdida entre os snapshots de ${previousKey} e ${latestKey} (server save 10:00).[/i]\n\n`
+    : `[i]Baseline de ${latestKey} coletada — a EXP de ontem aparece no próximo snapshot (amanhã pós server save).[/i]\n\n`;
+  const rows = [];
+  for (const [key, entry] of Object.entries(latest.entries || {})) {
+    const monitored = monitoredMap && monitoredMap.get(key);
+    const type = (monitored && monitored.type) || entry.type;
+    if (type !== 'friend' && type !== 'enemy') continue;
+    const prev = previous && previous.entries ? previous.entries[key] : null;
+    rows.push({ ...entry, type, expDiff: prev ? Number(entry.experience || 0) - Number(prev.experience || 0) : null,
+      levelDiff: prev ? Number(entry.level || 0) - Number(prev.level || 0) : null });
+  }
+  const section = (title, type) => {
+    const list = rows.filter((r) => r.type === type)
+      .sort((a, b) => (b.expDiff ?? -Infinity) - (a.expDiff ?? -Infinity) || (b.level || 0) - (a.level || 0));
+    const total = list.reduce((sum, r) => sum + (r.expDiff || 0), 0);
+    let text = `${title} (${list.length})${previous ? ' — total ' + formatExpDiffLabel(total) : ''}\n`;
+    text += list.length ? list.map((r) => {
+      const diffLabel = r.expDiff === null ? 'baseline'
+        : `[color=${r.expDiff >= 0 ? 'green' : 'red'}]${formatExpDiffLabel(r.expDiff)}[/color]`;
+      const levelLabel = r.levelDiff ? ` (${r.levelDiff > 0 ? '+' : ''}${r.levelDiff} lvl)` : '';
+      return `• [b]${sanitize(r.name)}[/b] — lvl ${formatNumberBR(r.level)} ${sanitize(r.vocation || '')} • ${diffLabel}${levelLabel} • rank #${formatNumberBR(r.rank)} • exp ${formatExpShort(r.experience)}`;
+    }).join('\n') : 'Ninguém no snapshot ainda.';
+    return text;
+  };
+  desc += section('💚 [b]FRIENDS[/b]', 'friend') + '\n\n' + section('⚔️ [b]ENEMYS[/b]', 'enemy');
+  const missing = monitoredMap ? [...monitoredMap.values()].filter((c) =>
+    (c.type === 'friend' || c.type === 'enemy') && c.characterName && !(latest.entries || {})[String(c.characterName).toLowerCase()]) : [];
+  if (missing.length) desc += `\n\n⚠️ Fora do highscores coletado: ${missing.map((c) => sanitize(c.characterName)).join(', ')}`;
+  desc += `\n\nSnapshot ${latestKey}${latest.capturedAt ? ' às ' + moment(latest.capturedAt).format('DD/MM HH:mm:ss') : ''} • próximo pós server save\nAtualizado ${now.format('DD/MM HH:mm:ss')}`;
+  return desc;
+};
+
+const publishDailyExpCache = (expState) => {
+  const days = (expState && expState.days) || {};
+  const dateKeys = Object.keys(days).sort();
+  if (dateKeys.length < 2) { global.dailyExpCache = global.dailyExpCache || {}; return; }
+  const latestKey = dateKeys[dateKeys.length - 1];
+  const previousKey = dateKeys[dateKeys.length - 2];
+  const latest = days[latestKey] || {};
+  const previous = days[previousKey] || {};
+  const cache = {};
+  for (const [key, entry] of Object.entries(latest.entries || {})) {
+    const prev = previous.entries ? previous.entries[key] : null;
+    if (!prev) continue;
+    cache[key] = { name: entry.name, level: entry.level, rank: entry.rank, experience: entry.experience,
+      expDiff: Number(entry.experience || 0) - Number(prev.experience || 0),
+      rankDiff: Number(prev.rank || 0) - Number(entry.rank || 0),
+      levelDiff: Number(entry.level || 0) - Number(prev.level || 0),
+      dateKey: latestKey, comparedToDate: previousKey };
+  }
+  global.dailyExpCache = cache;
+};
+
+const updateExpSnapshot = async (monitoredMap) => {
+  const coll = getStateCollection();
+  if (!coll || !monitoredMap || expSnapshotRunning) return null;
+  expSnapshotRunning = true;
+  try {
+    let doc = await coll.findOne({ key: 'exp-snapshots' }).catch(() => null);
+    let expState = doc && doc.days ? { days: doc.days } : { days: {} };
+    const cycleKey = getExpCycleDateKey();
+    if (!expState.days[cycleKey]) {
+      const wanted = new Map([...monitoredMap.entries()].filter(([, c]) => c.type === 'friend' || c.type === 'enemy'));
+      const entries = {};
+      let complete = false;
+      for (let page = 1; page <= EXP_SNAPSHOT_MAX_PAGES; page++) {
+        const result = await tibiaAPI.getHighscores(page, { filterWorld: true });
+        if (!result || result.error) {
+          console.error('[EXP] Snapshot ' + cycleKey + ': highscores falhou na página ' + page + ' — tento no próximo ciclo, sem gravar parcial.');
+          return expState;
+        }
+        const list = (result.data && result.data.highscores && result.data.highscores.highscore_list) || [];
+        for (const player of list) {
+          if (!player || !player.name || !isWorldPlayer(player)) continue;
+          const key = String(player.name).toLowerCase();
+          const monitored = wanted.get(key);
+          if (!monitored || entries[key]) continue;
+          entries[key] = { name: player.name, type: monitored.type, level: Number(player.level) || 0,
+            rank: Number(player.rank) || 0, experience: Number(player.value) || 0,
+            vocation: highscoreVocationName(player.vocation) };
+        }
+        if (Object.keys(entries).length >= wanted.size) { complete = true; break; }
+        if (list.length === 0 || (Number(result.totalCount) > 0 && page * list.length >= Number(result.totalCount))) { complete = true; break; }
+        if (page === EXP_SNAPSHOT_MAX_PAGES) complete = true; // teto: grava o que achou, faltantes avisados no canal
+      }
+      if (!complete) return expState;
+      expState.days[cycleKey] = { capturedAt: new Date().toISOString(), entries };
+      // Guarda só os últimos 14 ciclos.
+      for (const key of Object.keys(expState.days).sort().slice(0, -14)) delete expState.days[key];
+      await coll.updateOne({ key: 'exp-snapshots' },
+        { $set: { key: 'exp-snapshots', days: expState.days, updatedAt: new Date() } }, { upsert: true });
+      console.log('[EXP] Snapshot ' + cycleKey + ' gravado: ' + Object.keys(entries).length + '/' + wanted.size + ' friend/enemy.');
+    }
+    publishDailyExpCache(expState);
+    return expState;
+  } catch (e) {
+    console.error('[EXP] Erro no snapshot:', e.message || e);
+    return null;
+  } finally { expSnapshotRunning = false; }
+};
+
+const updateSpkPortChannels = async (teamspeak, { deaths, transfers, bans, monitoredMap, expState }) => {
+  const jobs = [
+    { needle: 'last deaths', channelName: LAST_DEATHS_CHANNEL_NAME, label: 'Last Deaths', description: buildLastDeathsDescription(await enrichDeaths(deaths, monitoredMap), monitoredMap), anchorExactNeedles: ['respawn'], anchorNeedles: ['imbuiment', 'status dos mundos', 'daily info'], anchorLabel: 'Respawn', state: lastDeathsChannelState, subscribePower: MEMBER_CHANNEL_SUBSCRIBE_POWER },
+    { needle: 'transfer', channelName: TRANSFERS_CHANNEL_NAME, label: 'Transferências', description: buildTransfersDescription(transfers, monitoredMap), anchorNeedles: ['last deaths', 'status dos mundos', 'daily info'], anchorLabel: 'Last Deaths', state: transfersChannelState },
+    { needle: 'bans', channelName: BANS_CHANNEL_NAME, label: 'Bans', description: buildBansDescription(await enrichBans(bans, monitoredMap), monitoredMap), anchorNeedles: ['transfer', 'last deaths', 'daily info'], anchorLabel: 'Transferências', state: bansChannelState },
+  ];
+  for (const job of jobs) {
+    try { await ensureInfoChannel(teamspeak, job); }
+    catch (e) { console.error('[EXTRAS] Canal ' + job.label + ':', e.message || e); }
+  }
+  // War: placar do Mongo (coleção war-events do lists.js).
+  try {
+    let events = [];
+    if (mongoose.connection && mongoose.connection.readyState === 1) {
+      events = await mongoose.connection.db.collection('warevents')
+        .find({}).sort({ time: -1 }).limit(200).toArray().catch(() => []);
+      if (!events.length) {
+        events = await mongoose.connection.db.collection('war-events')
+          .find({}).sort({ time: -1 }).limit(200).toArray().catch(() => []);
+      }
+    }
+    await ensureInfoChannel(teamspeak, {
+      needle: 'war', channelName: WAR_CHANNEL_NAME, label: 'War',
+      description: buildWarDescription(events),
+      anchorNeedles: ['bans', 'transfer', 'daily info'], anchorLabel: 'Bans',
+      state: warChannelState, subscribePower: MEMBER_CHANNEL_SUBSCRIBE_POWER,
+    });
+  } catch (e) { console.error('[EXTRAS] Canal War:', e.message || e); }
+  try {
+    await ensureInfoChannel(teamspeak, {
+      needle: 'exp de ontem', channelName: EXP_CHANNEL_NAME, label: 'EXP de Ontem',
+      description: buildExpDescription(expState, monitoredMap),
+      anchorNeedles: ['war', 'bans', 'daily info'], anchorLabel: 'War',
+      state: expChannelState, subscribePower: MEMBER_CHANNEL_SUBSCRIBE_POWER,
+    });
+  } catch (e) { console.error('[EXTRAS] Canal EXP de Ontem:', e.message || e); }
+};
+
+// Hunted: ciclo próprio de 1 min (1 req online/min, reusando o cache
+// de 2s da API). Masslog = 5+ inimigos que não estavam online no
+// ciclo anterior; baseline no boot, cooldown de 30 min.
+const durationLabelMs = (fromMs, nowMs) => {
+  const minutes = Math.max(0, Math.floor((nowMs - fromMs) / 60000));
+  if (minutes < 60) return minutes + 'm';
+  return Math.floor(minutes / 60) + 'h' + String(minutes % 60).padStart(2, '0') + 'm';
+};
+
+// Hunted igual SPK: online há quanto tempo, guild, foco 🎯, histórico
+// mortes/kills (warevents), offline com último visto, últimos
+// movimentos (logou/deslogou) e exiva pronto. Estado persistido no
+// Mongo (key hunted-state) pra restart não zerar último visto.
+// Masslog = 5+ inimigos que não estavam online no ciclo anterior;
+// baseline no boot, cooldown de 30 min, poke + PM.
+const runHuntedCycle = async (teamspeak) => {
+  if (huntedCycleRunning || !teamspeak) return;
+  huntedCycleRunning = true;
+  try {
+    const monitoredMap = await getMonitoredMapSafe();
+    if (!monitoredMap) return;
+    const enemies = [...monitoredMap.values()].filter((c) => c.type === 'enemy' || c.isFocus);
+    const online = await tibiaAPI.getWorldOnline();
+    if (!Array.isArray(online) || online.length === 0) return; // leitura vazia não vira "todos deslogaram"
+    const onlineByName = new Map(online.map((pl) => [String(pl.name).toLowerCase(), pl]));
+    const coll = getStateCollection();
+    if (!huntedStateLoaded) {
+      huntedStateLoaded = true;
+      if (coll) {
+        try {
+          const doc = await coll.findOne({ key: 'hunted-state' });
+          if (doc) {
+            huntedLastSeen = doc.lastSeen || {};
+            huntedEvents = doc.events || [];
+            huntedPrevOnlineSince = doc.onlineSince || {};
+          }
+        } catch (e) { console.error('[HUNTED] Erro lendo estado:', e.message || e); }
+      }
+    }
+    // Histórico mortes/kills dos monitorados.
+    let warevents = [];
+    if (mongoose.connection && mongoose.connection.readyState === 1) {
+      warevents = await mongoose.connection.db.collection('warevents')
+        .find({}).sort({ time: -1 }).limit(500).toArray().catch(() => []);
+    }
+    const nowMs = Date.now();
+    const nowLabel = moment().format('DD/MM HH:mm:ss');
+    const transitions = [];
+    const hunted = enemies.map((c) => {
+      const key = String(c.characterName).toLowerCase();
+      const pl = onlineByName.get(key);
+      const isOnline = Boolean(pl);
+      if (isOnline) {
+        if (!huntedPrevOnlineSince[key]) {
+          huntedPrevOnlineSince[key] = nowMs;
+          if (huntedPrevOnline !== null) transitions.push({ kind: 'online', name: c.characterName, atLabel: nowLabel });
+        }
+        huntedLastSeen[key] = nowMs;
+      } else if (huntedPrevOnline && huntedPrevOnline.has(key)) {
+        transitions.push({ kind: 'offline', name: c.characterName, atLabel: nowLabel });
+        huntedLastSeen[key] = nowMs;
+        delete huntedPrevOnlineSince[key];
+      }
+      let deaths = 0; let kills = 0; let lastDeathAt = null;
+      for (const e of warevents) {
+        const victim = String(e.characterName || '').toLowerCase();
+        const killerNames = (e.killers || []).map((k) => String((k && k.name) || k).toLowerCase());
+        if (victim === key) { deaths++; if (!lastDeathAt) lastDeathAt = e.time; }
+        const victimChar = monitoredMap.get(victim);
+        if (victimChar && victimChar.type === 'friend' && killerNames.includes(key)) kills++;
+      }
+      return {
+        name: c.characterName,
+        level: Number(pl?.level) || Number(c.level) || null,
+        vocation: (pl && pl.vocation) || c.vocation || '',
+        guild: c.actualGuild || c.guildName || '',
+        isFocus: Boolean(c.isFocus),
+        online: isOnline,
+        onlineLabel: isOnline ? durationLabelMs(huntedPrevOnlineSince[key] || nowMs, nowMs) : null,
+        lastSeenLabel: huntedLastSeen[key] ? moment(huntedLastSeen[key]).format('DD/MM HH:mm:ss') : null,
+        lastDeathLabel: lastDeathAt ? moment(lastDeathAt).format('DD/MM HH:mm:ss') : null,
+        deaths, kills,
+      };
+    }).sort((a, b) => Number(b.online) - Number(a.online) || Number(b.isFocus) - Number(a.isFocus) || (b.level || 0) - (a.level || 0));
+    const enemiesOnline = hunted.filter((h) => h.online);
+    const novos = transitions.filter((t) => t.kind === 'online');
+    if (novos.length >= 5) {
+      huntedEvents = [{ kind: 'masslog', name: novos.length + ' inimigos', atLabel: nowLabel }, ...transitions, ...huntedEvents].slice(0, 50);
+      if (Date.now() - huntedLastMasslogAt > 1800000) {
+        huntedLastMasslogAt = Date.now();
+        await sendAlert(teamspeak,
+          `🎯 MASSLOG: ${novos.length} inimigos logaram!`,
+          `🎯 [b]MASSLOG DE INIMIGOS — ${WORLD}[/b]\n━━━━━━━━━━━━━━━━━━\n` +
+          novos.map((t) => `• [b]${sanitize(t.name)}[/b]`).join('\n'));
+      }
+    } else if (transitions.length) {
+      huntedEvents = [...transitions, ...huntedEvents].slice(0, 50);
+    }
+    huntedPrevOnline = new Set(enemiesOnline.map((h) => String(h.name).toLowerCase()));
+    if (coll) {
+      coll.updateOne({ key: 'hunted-state' },
+        { $set: { key: 'hunted-state', lastSeen: huntedLastSeen, events: huntedEvents, onlineSince: huntedPrevOnlineSince, updatedAt: new Date() } },
+        { upsert: true }).catch(() => {});
+    }
+    await ensureInfoChannel(teamspeak, {
+      needle: 'hunted', channelName: HUNTED_CHANNEL_NAME, label: 'Hunted Tracker',
+      description: buildHuntedDescription(hunted, huntedEvents),
+      anchorNeedles: ['enemys', 'daily info'], anchorLabel: 'Enemys',
+      state: huntedChannelState, subscribePower: MEMBER_CHANNEL_SUBSCRIBE_POWER,
+    });
+  } catch (e) {
+    console.error('[HUNTED] Erro no ciclo:', e.message || e);
+  } finally { huntedCycleRunning = false; }
+};
+
+// Last Deaths: ciclo próprio de 15s (API direta, sem Cloudflare) —
+// é ele que carimba o [Xs] de captura; o ciclo de 10 min dos extras
+// só repete a descrição já carimbada.
+const runLastDeathsCycle = async (teamspeak) => {
+  if (lastDeathsCycleRunning || !teamspeak) return;
+  lastDeathsCycleRunning = true;
+  try {
+    const deaths = await fetchLastDeathsFeed();
+    const monitoredMap = await getMonitoredMapSafe();
+    const enrichedDeaths = await enrichDeaths(deaths, monitoredMap);
+    const description = buildLastDeathsDescription(enrichedDeaths, monitoredMap);
+    const displayedCounts = selectDisplayedDeaths(enrichedDeaths);
+    const pvpCount = displayedCounts.pvp.length;
+    // Log só DEPOIS do channelEdit: antes ele dizia "canal
+    // atualizado" antes de editar, escondendo a recusa do TS3.
+    const ensured = await ensureInfoChannel(teamspeak, {
+      needle: 'last deaths', channelName: LAST_DEATHS_CHANNEL_NAME, label: 'Last Deaths',
+      description,
+      anchorExactNeedles: ['respawn'], anchorNeedles: ['imbuiment', 'status dos mundos', 'daily info'], anchorLabel: 'Respawn',
+      state: lastDeathsChannelState, subscribePower: MEMBER_CHANNEL_SUBSCRIBE_POWER, forceDescriptionUpdate: true,
+    });
+    if (!ensured || !ensured.ok) {
+      console.error('[LAST DEATHS] Ciclo capturou ' + enrichedDeaths.length + ' mortes, mas NÃO atualizou o canal (canal não encontrado/criação recusada).');
+      return;
+    }
+    if (true) { // loga todo ciclo de 15s: prova que atualizou
+      lastDeathsLastCycleCount = enrichedDeaths.length;
+      lastDeathsLastCycleLogAt = Date.now();
+      const displayed = selectDisplayedDeaths(enrichedDeaths);
+      const shown = [...displayed.pvp.slice(0, LAST_DEATHS_PER_SECTION), ...displayed.pve.slice(0, LAST_DEATHS_PER_SECTION)];
+      const withVocation = shown.filter((d) => deathVocation(d, monitoredMap)).length;
+      console.log('[LAST DEATHS] ciclo ok ' + moment().format('HH:mm:ss') + ': feed ' + displayedCounts.list.length + ' mortes desde o SS (PvP ' + pvpCount + ' / PvE ' + displayedCounts.pve.length + '), vocação ' + withVocation + '/' + shown.length + ' exibidas, canal cid ' + ensured.cid + ' editado (' + ensured.descriptionBytes + ' bytes).');
+    }
+  } catch (e) {
+    console.error('[LAST DEATHS] Erro no ciclo:', e.message || e);
+  } finally { lastDeathsCycleRunning = false; }
+};
+
 /* ---------------- !guild (consulta) ---------------- */
 
 export const formatGuildMessage = async (guildName) => {
@@ -1763,6 +2762,7 @@ const runExtrasCycle = async (teamspeak, reason = 'normal') => {
     }
     const bans = await tibiaAPI.getBans();
     const transfers = await tibiaAPI.getTransfers();
+    const deaths = await fetchLastDeathsFeed();
 
     const dailyInfo = mergeDailyInfoData({ boosted, worldStatus, news, changelog });
     let dailyInfoUpdated = false;
@@ -1781,6 +2781,8 @@ const runExtrasCycle = async (teamspeak, reason = 'normal') => {
       // retry pós-SS, que continua sendo Daily Info + Bazaar.
       await updateTopPlayersChannel(teamspeak, highscores, monitoredMapForChannels);
       await updateWorldsChannel(teamspeak, worlds);
+      const expState = await updateExpSnapshot(monitoredMapForChannels);
+      await updateSpkPortChannels(teamspeak, { deaths, transfers, bans, monitoredMap: monitoredMapForChannels, expState });
     }
 
     // Pra rodada pós-SS ser considerada concluída, o essencial do
@@ -1872,6 +2874,13 @@ export const startRubinotExtras = (teamspeak) => {
   setTimeout(() => runExtrasCycle(teamspeak), FIRST_RUN_DELAY_MS);
   setInterval(() => runExtrasCycle(teamspeak), CYCLE_MS);
   schedulePostServerSaveCycle(teamspeak);
+  setTimeout(() => runChannelTreeCycle(teamspeak), 25000);
+  setInterval(() => runChannelTreeCycle(teamspeak), 60000);
+  setTimeout(() => runHuntedCycle(teamspeak), 20000);
+  setInterval(() => runHuntedCycle(teamspeak), 60000);
+  setTimeout(() => runLastDeathsCycle(teamspeak), 18000);
+  setInterval(() => runLastDeathsCycle(teamspeak), 15000);
+  try { startRespawnChecker(teamspeak); } catch (e) { console.error('[RESPAWN] Não iniciou:', e.message || e); }
 };
 
 // Exportados pra simulação/teste da formatação e do agendamento.
@@ -1884,4 +2893,5 @@ export {
   getPostServerSaveRetryDelayMs,
   decideServerSaveAnnouncement,
   buildServerSaveReturnMessage,
+  getExpCycleDateKey,
 };

@@ -211,24 +211,27 @@ const formatMonthlyLevelDiff = (startLevel, currentLevel) => {
   return '+0';
 };
 
+// EXP curta igual o Edson pediu: 5.633.455.817 -> 5,6kkk;
+// 12.500.000 -> 12,5kk; 1.500 -> 1,5k. Uma casa decimal com
+// vírgula, sem ",0" sobrando.
+const formatExpShort = (value) => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '0';
+  const abs = Math.abs(num);
+  const sign = num < 0 ? '-' : '';
+  if (abs < 1000) return sign + String(Math.round(abs));
+  const divisor = abs >= 1000000000 ? 1000000000 : abs >= 1000000 ? 1000000 : 1000;
+  const suffix = divisor === 1000000000 ? 'kkk' : divisor === 1000000 ? 'kk' : 'k';
+  const scaled = (abs / divisor).toFixed(1).replace('.', ',').replace(',0', '');
+  return sign + scaled + suffix;
+};
+
 const formatExpDiff = (expDiff) => {
   if (!expDiff && expDiff !== 0) return '';
   const isPositive = expDiff >= 0;
-  const abs = Math.abs(expDiff);
-  let formatted = '';
-
-  if (abs >= 1000000) {
-    formatted = (abs / 1000000).toFixed(2) + 'kk';
-  } else if (abs >= 1000) {
-    formatted = (abs / 1000).toFixed(1) + 'k';
-  } else {
-    formatted = abs + '';
-  }
-
   const color = isPositive ? 'green' : 'red';
-  const sign = isPositive ? '+' : '-';
-
-  return ` - [color=${color}]${sign}${formatted}[/color]`;
+  const sign = isPositive ? '+' : '';
+  return ` - [color=${color}]${sign}${formatExpShort(expDiff)}[/color]`;
 };
 
 // Rank e experiência total vêm do cache que o EXP tracker já monta
@@ -240,10 +243,7 @@ const formatExpDiff = (expDiff) => {
 const formatExperienceTotal = (experience) => {
   const value = Number(experience);
   if (!Number.isFinite(value) || value <= 0) return '';
-  if (value >= 1000000000) return `${(value / 1000000000).toFixed(2)}kkk`;
-  if (value >= 1000000) return `${(value / 1000000).toFixed(2)}kk`;
-  if (value >= 1000) return `${(value / 1000).toFixed(1)}k`;
-  return `${Math.round(value)}`;
+  return formatExpShort(value);
 };
 
 const formatRankExperienceLabel = (expData) => {
@@ -259,10 +259,10 @@ const formatRankExperienceLabel = (expData) => {
   return parts.length ? ` - ${parts.join(' - ')}` : '';
 };
 
-// Neutro online há 12h ou mais direto (720 min) ganha a marca de
+// Neutro online há 8h ou mais direto (480 min, igual SPK) ganha a marca de
 // possível bot. A sessão é medida pelo firstSeenOnline do tracker
 // (a sessão atual, não a soma do dia).
-const BOT_FLAG_MINUTES = 720;
+const BOT_FLAG_MINUTES = 480;
 
 const buildCharacterDescription = async ({ name, vocation, level }, isNeutral = false, trackerByName = null) => {
   if (isNeutral) {
