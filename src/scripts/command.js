@@ -1,6 +1,7 @@
 import moment from 'moment';
 import { canDo } from '../utils/permissions';
 import { formatHelpMessage } from '../utils/help';
+import { displayHuntedText } from '../utils/listChannels.js';
 import { isUserServerAdmin } from './server-groups';
 import { BOT_NAME, COMMANDS_MAP } from '../utils/constants';
 import { parseLootSession } from '../utils/lootSplit';
@@ -14,6 +15,8 @@ import { getGroupId } from '../utils/ts3-resolver';
 import { formatGuildMessage } from './rubinot-extras.js';
 import { createDescHandler } from './desc-command.js';
 import TibiaAPI from '../api/tibia/index.js';
+import { claimRespawn, findRespawn, formatRespawnBoard, formatRespawnClaimed, formatRespawnQueued, formatRespawnReleased, formatRespawnRenewed, formatTimeBRT, getOnlineTsIds, getRespawnBoard, getRespawnCollection, releaseOwnRespawn, releaseRespawn } from '../utils/respawns.js';
+import { updateRespawnChannels } from './respawn-checker.js';
 
 const tibiaAPI = new TibiaAPI();
 
@@ -389,6 +392,61 @@ Log inválido ou incompleto.`
       }
     }
 
+
+    /* RESP (fila de respawn, portado do SPK) */
+    if (command === '!resp') {
+      msgAsList.shift();
+      const arg = msgAsList.join(' ').trim();
+      try {
+        const coll = getRespawnCollection();
+        if (!coll) return invoker.message('❌ Não consegui falar com o banco agora, tenta de novo em instantes.');
+        if (!arg || arg.toLowerCase() === 'lista') {
+          return invoker.message(formatRespawnBoard(await getRespawnBoard(coll)));
+        }
+        const low = arg.toLowerCase();
+        if (low === 'sair' || low === 'leave' || low === 'soltar') {
+          const online = await getOnlineTsIds(teamspeak);
+          const result = await releaseOwnRespawn(coll, clientUniqueId, (id) => online.has(id));
+          if (result.status === 'none') return invoker.message('❌ Você não está segurando nenhum respawn.');
+          if (result.next) {
+            const nextClient = online.get(result.next.id);
+            if (nextClient) { try { await nextClient.message(`🎯 Sua vez no [b]${result.spawn.name}[/b]! O respawn é seu por 2h (até ${formatTimeBRT(result.next.expiresAt)}).`); } catch (_) {} }
+          }
+          await updateRespawnChannels(teamspeak);
+          return invoker.message(formatRespawnReleased(result.spawn, result.next, false));
+        }
+        if (low.startsWith('liberar ')) {
+          const isServerAdmin = await isUserServerAdmin(teamspeak, parsedServerGroups);
+          const hasBotPerm = dbUserGroups.some((g) => g.name === 'Bot Admin' || g.name === 'Bot Moderator');
+          if (!isServerAdmin && !hasBotPerm) return invoker.message('❌ Você não tem permissão para liberar o respawn de outra pessoa.');
+          const spawn = findRespawn(low.slice('liberar '.length).trim());
+          if (!spawn) return invoker.message('❌ Respawn não encontrado. Use !resp pra ver a lista.');
+          const online = await getOnlineTsIds(teamspeak);
+          const result = await releaseRespawn(coll, spawn.code, clientUniqueId, true, (id) => online.has(id));
+          if (result.status === 'not-found') return invoker.message(`ℹ️ ${spawn.name} já está livre.`);
+          if (result.next) {
+            const nextClient = online.get(result.next.id);
+            if (nextClient) { try { await nextClient.message(`🎯 Sua vez no [b]${result.spawn.name}[/b]! O respawn é seu por 2h (até ${formatTimeBRT(result.next.expiresAt)}).`); } catch (_) {} }
+          }
+          await updateRespawnChannels(teamspeak);
+          return invoker.message(formatRespawnReleased(result.spawn, result.next, true));
+        }
+        const spawn = findRespawn(arg);
+        if (!spawn) return invoker.message('❌ Respawn não encontrado. Use !resp pra ver a lista.');
+        const result = await claimRespawn(coll, spawn, clientUniqueId, client_nickname, Date.now());
+        if (['claimed', 'renewed', 'queued'].includes(result.status)) await updateRespawnChannels(teamspeak);
+        if (result.status === 'claimed') return invoker.message(formatRespawnClaimed(result.spawn, result.claim, client_nickname));
+        if (result.status === 'renewed') return invoker.message(formatRespawnRenewed(result.spawn, result.claim, client_nickname));
+        if (result.status === 'queued') return invoker.message(formatRespawnQueued(result.spawn, result.claim, result.position, client_nickname));
+        if (result.status === 'already-queued') return invoker.message(`ℹ️ Você já está na fila do [b]${result.spawn.name}[/b] (nº ${result.position}).`);
+        if (result.status === 'has-other') return invoker.message(`❌ Você já está segurando [b]${result.other ? result.other.name : 'outro respawn'}[/b]. Solta ele com !resp sair antes de pegar outro.`);
+        return invoker.message('❌ Não consegui processar o !resp.');
+      } catch (error) {
+        console.error('[RESP ERROR]', error.message || error);
+        return invoker.message('❌ Erro no !resp.');
+      }
+    }
+
     /* GUILD (consulta: membros online da guild) */
     if (command === '!guild') {
       msgAsList.shift();
@@ -469,12 +527,12 @@ Log inválido ou incompleto.`
       }
     }
 
-    /* REMOVE GUILD ENEMY */
-    if (command === '!removeguildenemy' || command === '!removeenemybyguild') {
+    /* REMOVE GUILD HUNTED */
+    if (command === '!removeguildhunted' || command === '!removehuntedbyguild' || command === '!removeguildenemy' || command === '!removeenemybyguild') {
       msgAsList.shift();
       const guildName = msgAsList.join(' ').trim();
       if (!guildName) {
-        return invoker.message('Use: [b]!removeguildenemy Nome da Guild[/b]');
+        return invoker.message('Use: [b]!removeguildhunted Nome da Guild[/b]');
       }
       const isServerAdmin = await isUserServerAdmin(teamspeak, parsedServerGroups);
       const hasBotPerm = dbUserGroups.some((g) => g.name === 'Bot Admin' || g.name === 'Bot Moderator');
@@ -482,21 +540,21 @@ Log inválido ou incompleto.`
         return invoker.message('❌ Você não tem permissão para remover guilds.');
       }
       try {
-        invoker.message(`⏳ Removendo membros da guild [b]${guildName}[/b] dos Enemies...`);
+        invoker.message(`⏳ Removendo membros da guild [b]${guildName}[/b] dos Hunteds...`);
         const result = await removeCharactersByGuildName(guildName, 'enemy');
         return invoker.message(
-          `✅ [b]GUILD REMOVIDA (ENEMIES)[/b]\n` +
+          `✅ [b]GUILD REMOVIDA (HUNTEDS)[/b]\n` +
           `🛡️ Guild: [b]${guildName}[/b]\n` +
-          `🔴 Enemies removidos: [b]${result.removed}[/b]`
+          `🔴 Hunteds removidos: [b]${result.removed}[/b]`
         );
       } catch (error) {
-        console.error('[REMOVEGUILDENEMY ERROR]', error);
-        return invoker.message(`❌ Erro ao remover guild dos Enemies: ${error.message || error}`);
+        console.error('[REMOVEGUILDHUNTED ERROR]', error);
+        return invoker.message(`❌ Erro ao remover guild dos Hunteds: ${error.message || error}`);
       }
     }
 
-    /* CLEAN NO GUILD (FRIENDS / ENEMIES / ALL) */
-    if (command === '!cleannoguildfriend' || command === '!cleannoguildenemy' || command === '!cleannoguild') {
+    /* CLEAN NO GUILD (FRIENDS / HUNTEDS / ALL) */
+    if (command === '!cleannoguildfriend' || command === '!cleannoguildhunted' || command === '!cleannoguildenemy' || command === '!cleannoguild') {
       const isServerAdmin = await isUserServerAdmin(teamspeak, parsedServerGroups);
       const hasBotPerm = dbUserGroups.some((g) => g.name === 'Bot Admin' || g.name === 'Bot Moderator');
       if (!isServerAdmin && !hasBotPerm) {
@@ -506,27 +564,27 @@ Log inválido ou incompleto.`
         if (command === '!cleannoguildfriend') {
           const result = await removeCharactersWithoutGuild('friend');
           return invoker.message(`🧹 [b]Limpeza Concluída[/b]: [b]${result.deletedCount}[/b] Friends sem guild vinculada foram removidos.`);
-        } else if (command === '!cleannoguildenemy') {
+        } else if (command === '!cleannoguildhunted' || command === '!cleannoguildenemy') {
           const result = await removeCharactersWithoutGuild('enemy');
-          return invoker.message(`🧹 [b]Limpeza Concluída[/b]: [b]${result.deletedCount}[/b] Enemies sem guild vinculada foram removidos.`);
+          return invoker.message(`🧹 [b]Limpeza Concluída[/b]: [b]${result.deletedCount}[/b] Hunteds sem guild vinculada foram removidos.`);
         } else {
           msgAsList.shift();
           const subType = (msgAsList[0] || '').toLowerCase();
           if (subType === 'friend' || subType === 'friends') {
             const res = await removeCharactersWithoutGuild('friend');
             return invoker.message(`🧹 [b]Limpeza Concluída[/b]: [b]${res.deletedCount}[/b] Friends sem guild vinculada foram removidos.`);
-          } else if (subType === 'enemy' || subType === 'enemies') {
+          } else if (subType === 'enemy' || subType === 'enemies' || subType === 'hunted' || subType === 'hunteds') {
             const res = await removeCharactersWithoutGuild('enemy');
-            return invoker.message(`🧹 [b]Limpeza Concluída[/b]: [b]${res.deletedCount}[/b] Enemies sem guild vinculada foram removidos.`);
+            return invoker.message(`🧹 [b]Limpeza Concluída[/b]: [b]${res.deletedCount}[/b] Hunteds sem guild vinculada foram removidos.`);
           } else {
             const resFriend = await removeCharactersWithoutGuild('friend');
-            const resEnemy = await removeCharactersWithoutGuild('enemy');
+            const resHunted = await removeCharactersWithoutGuild('enemy');
             return invoker.message(
               `🧹 [b]LIMPEZA GERAL DE AVULSOS[/b]\n` +
               `━━━━━━━━━━━━━━━━━━\n` +
               `🟢 Friends avulsos removidos: [b]${resFriend.deletedCount}[/b]\n` +
-              `🔴 Enemies avulsos removidos: [b]${resEnemy.deletedCount}[/b]\n` +
-              `Total: [b]${resFriend.deletedCount + resEnemy.deletedCount}[/b] registros limpos.`
+              `🔴 Hunteds avulsos removidos: [b]${resHunted.deletedCount}[/b]\n` +
+              `Total: [b]${resFriend.deletedCount + resHunted.deletedCount}[/b] registros limpos.`
             );
           }
         }
@@ -549,7 +607,7 @@ Log inválido ou incompleto.`
     const response = await executeCommand(command, teamspeak, msgAsList, cid);
 
     if (response.message) {
-      invoker.message(response.message);
+      invoker.message(displayHuntedText(response.message));
     }
 
     return true;

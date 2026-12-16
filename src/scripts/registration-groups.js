@@ -85,6 +85,46 @@ async function getCurrentGroups(teamspeak, clid) {
   return [];
 }
 
+// Status igual ao SPK: main online = grupo Online; algum maker da
+// descrição online = grupo Online Maker; nenhum dos dois = Offline.
+// Lista online vazia/inválida (server save ou API fora) = null:
+// não mexe em nenhum grupo de status nesse ciclo.
+export function decideStatusGroups(isOnline, isMakerOnline, isOnlineListValid) {
+  if (!isOnlineListValid) return null;
+  return {
+    online: Boolean(isOnline),
+    onlineMaker: Boolean(isMakerOnline),
+    offline: !isOnline && !isMakerOnline,
+  };
+}
+
+let onlineMakerSgidCache = null;
+let onlineMakerCreateTried = false;
+
+// Grupo "Online Maker" (nome do SPK; aceita "Online Makers" se já
+// existir assim no Rubinot). Se não existir, cria uma vez por processo.
+async function resolveOnlineMakerSgid(teamspeak) {
+  const existing = getGroupId('Online Maker') || getGroupId('Online Makers');
+  if (existing) return Number(existing);
+  if (onlineMakerSgidCache) return onlineMakerSgidCache;
+  if (onlineMakerCreateTried) return null;
+  onlineMakerCreateTried = true;
+  try {
+    const created = await teamspeak.serverGroupCreate('Online Maker', 1);
+    const raw = Array.isArray(created) ? created[0] : created;
+    const sgid = Number(raw && (raw.sgid || (raw.propcache && raw.propcache.sgid)));
+    if (sgid) {
+      onlineMakerSgidCache = sgid;
+      console.log('[REGSYNC RUBINOT] Grupo "Online Maker" criado (sgid ' + sgid + ').');
+      return sgid;
+    }
+    throw new Error('serverGroupCreate não devolveu sgid');
+  } catch (err) {
+    console.error('[REGSYNC RUBINOT] Não consegui criar o grupo "Online Maker" (' + err.message + ') — maker online ainda tira o Offline; crie o grupo no TS e reinicie o bot.');
+  }
+  return null;
+}
+
 export const syncRegistrationGroups = async (teamspeak) => {
   if (!teamspeak) return;
 
@@ -97,7 +137,10 @@ export const syncRegistrationGroups = async (teamspeak) => {
     // segue sem online check
   }
 
-  const onlineNames = new Set(worldOnline.map(p => p.name));
+  const isOnlineListValid = Array.isArray(worldOnline) && worldOnline.length > 0;
+  const onlineNames = new Set(
+    (isOnlineListValid ? worldOnline : []).map((p) => String(p.name || '').trim().toLowerCase())
+  );
 
   for (const client of clients) {
     try {
@@ -123,9 +166,11 @@ export const syncRegistrationGroups = async (teamspeak) => {
       const { vocation, level } = char.info;
       const vocName = getVocationName(vocation);
       const lvlName = getLevelGroupName(level);
-      const isOnline = onlineNames.has(main);
+      const makers = extractMakers(desc);
+      const isOnline = onlineNames.has(main.trim().toLowerCase());
+      const isMakerOnline = makers.some((maker) => onlineNames.has(maker.trim().toLowerCase()));
 
-      console.log(`[REGSYNC RUBINOT] ${main} | vocation: ${vocation} (${vocName}) | level: ${level} (${lvlName}) | online: ${isOnline}`);
+      console.log(`[REGSYNC RUBINOT] ${main} | vocation: ${vocation} (${vocName}) | level: ${level} (${lvlName}) | online: ${isOnline} | makers: ${makers.join(', ') || '-'} | makerOnline: ${isMakerOnline}`);
 
       let currentGroups = await getCurrentGroups(teamspeak, clid);
 
@@ -171,25 +216,23 @@ export const syncRegistrationGroups = async (teamspeak) => {
         }
       }
 
-      // Online / Offline
-      const onlineSgid = getGroupId('Online');
-      const offlineSgid = getGroupId('Offline');
-
-      currentGroups = await getCurrentGroups(teamspeak, clid);
-
-      if (isOnline) {
-        if (offlineSgid && currentGroups.includes(offlineSgid)) {
-          await teamspeak.serverGroupDelClient(dbid, offlineSgid);
-        }
-        if (onlineSgid && !currentGroups.includes(onlineSgid)) {
-          await teamspeak.serverGroupAddClient(dbid, onlineSgid);
-        }
-      } else {
-        if (onlineSgid && currentGroups.includes(onlineSgid)) {
-          await teamspeak.serverGroupDelClient(dbid, onlineSgid);
-        }
-        if (offlineSgid && !currentGroups.includes(offlineSgid)) {
-          await teamspeak.serverGroupAddClient(dbid, offlineSgid);
+      // Online / Online Maker / Offline (igual SPK)
+      const statusGroups = decideStatusGroups(isOnline, isMakerOnline, isOnlineListValid);
+      if (statusGroups) {
+        const wanted = [
+          [getGroupId('Online'), statusGroups.online],
+          [await resolveOnlineMakerSgid(teamspeak), statusGroups.onlineMaker],
+          [getGroupId('Offline'), statusGroups.offline],
+        ];
+        for (const [sgidRaw, shouldHave] of wanted) {
+          const sgid = Number(sgidRaw);
+          if (!sgid) continue;
+          currentGroups = await getCurrentGroups(teamspeak, clid);
+          if (shouldHave && !currentGroups.includes(sgid)) {
+            await teamspeak.serverGroupAddClient(dbid, sgid);
+          } else if (!shouldHave && currentGroups.includes(sgid)) {
+            await teamspeak.serverGroupDelClient(dbid, sgid);
+          }
         }
       }
 

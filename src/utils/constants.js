@@ -43,7 +43,7 @@ export const INITIAL_CHANNELS = [{
   name: '[*cspacer]▂▂▂▂▂▂',
 },{
   type: 'enemy',
-  name: '[cspacer]Rubinot Enemys (0/0)',
+  name: '[cspacer]Rubinot Hunteds (0/0)',
 }, {
   type: 'friend',
   name: '[cspacer]Rubinot Friends (0/0)',
@@ -140,7 +140,7 @@ export const COMMANDS_MAP = {
     howToUse: '!mmove ${senhaDoCanal} - move todos para o canal onde você está',
   },
 
-  '!addEnemy': {
+  '!addHunted': {
     groups: [ADMIN_GROUP_NAME],
     exec: async (teamspeak, msgAsList) => {
       try {
@@ -150,7 +150,7 @@ export const COMMANDS_MAP = {
         if (!characterName) {
           return {
             ok: false,
-            message: '❌ Você precisa informar o nome do personagem inimigo.',
+            message: '❌ Você precisa informar o nome do personagem hunted.',
           };
         }
 
@@ -159,26 +159,26 @@ export const COMMANDS_MAP = {
         if (result?.alreadyExists) {
           return {
             ok: true,
-            message: `ℹ️ O inimigo ${characterName} já estava cadastrado.`,
+            message: `ℹ️ O hunted ${characterName} já estava cadastrado.`,
           };
         }
 
         return {
           ok: true,
-          message: `✅ Inimigo adicionado com sucesso: ${characterName}.`,
+          message: `✅ Hunted adicionado com sucesso: ${characterName}.`,
         };
       } catch (error) {
         console.error(error);
         return {
           ok: false,
-          message: '❌ Erro ao adicionar o inimigo.',
+          message: '❌ Erro ao adicionar o hunted.',
         };
       }
     },
-    howToUse: '!addEnemy ${nome} - adiciona um personagem na lista de inimigos',
+    howToUse: '!addHunted ${nome} - adiciona um personagem na lista de hunteds',
   },
 
-  '!addEnemysByGuild': {
+  '!addHuntedsByGuild': {
     groups: [ADMIN_GROUP_NAME],
     exec: async (_, msgAsList) => {
       try {
@@ -196,20 +196,20 @@ export const COMMANDS_MAP = {
 
         return {
           ok: true,
-          message: `✅ Guild de inimigos processada: ${guildName}. Adicionados: ${result.added}. Já existentes: ${result.alreadyExists}. Total encontrado: ${result.total}.`,
+          message: `✅ Guild de hunteds processada: ${guildName}. Adicionados: ${result.added}. Já existentes: ${result.alreadyExists}. Total encontrado: ${result.total}.`,
         };
       } catch (error) {
         console.error(error);
         return {
           ok: false,
-          message: '❌ Erro ao adicionar a guild de inimigos.',
+          message: '❌ Erro ao adicionar a guild de hunteds.',
         };
       }
     },
-    howToUse: '!addEnemysByGuild ${guild} - adiciona todos os membros da guild como inimigos',
+    howToUse: '!addHuntedsByGuild ${guild} - adiciona todos os membros da guild como hunteds',
   },
 
-  '!removeEnemysByGuild': {
+  '!removeHuntedsByGuild': {
     groups: [ADMIN_GROUP_NAME],
     exec: async (_, msgAsList) => {
       try {
@@ -227,20 +227,20 @@ export const COMMANDS_MAP = {
 
         return {
           ok: true,
-          message: `✅ Guild de enemys removida: ${guildName}. Removidos: ${result.removed} personagem(ns).`,
+          message: `✅ Guild de hunteds removida: ${guildName}. Removidos: ${result.removed} personagem(ns).`,
         };
       } catch (error) {
         console.error(error);
         return {
           ok: false,
-          message: '❌ Erro ao remover a guild de enemys.',
+          message: '❌ Erro ao remover a guild de hunteds.',
         };
       }
     },
-    howToUse: '!removeEnemysByGuild ${guild} - remove todos os membros da guild da lista de enemys',
+    howToUse: '!removeHuntedsByGuild ${guild} - remove todos os membros da guild da lista de hunteds',
   },
 
-  '!removeEnemy': {
+  '!removeHunted': {
     groups: [ADMIN_GROUP_NAME],
     exec: async (teamspeak, msgAsList) => {
       try {
@@ -250,7 +250,7 @@ export const COMMANDS_MAP = {
         if (!characterName) {
           return {
             ok: false,
-            message: '❌ Você precisa informar o nome do personagem inimigo.',
+            message: '❌ Você precisa informar o nome do personagem hunted.',
           };
         }
 
@@ -259,23 +259,23 @@ export const COMMANDS_MAP = {
         if (!result?.removed) {
           return {
             ok: true,
-            message: `ℹ️ O inimigo ${characterName} não estava cadastrado.`,
+            message: `ℹ️ O hunted ${characterName} não estava cadastrado.`,
           };
         }
 
         return {
           ok: true,
-          message: `✅ Inimigo removido com sucesso: ${characterName}.`,
+          message: `✅ Hunted removido com sucesso: ${characterName}.`,
         };
       } catch (error) {
         console.error(error);
         return {
           ok: false,
-          message: '❌ Erro ao remover o inimigo.',
+          message: '❌ Erro ao remover o hunted.',
         };
       }
     },
-    howToUse: '!removeEnemy ${nome} - remove um personagem da lista de inimigos',
+    howToUse: '!removeHunted ${nome} - remove um personagem da lista de hunteds',
   },
 
   '!addFriend': {
@@ -409,7 +409,7 @@ export const COMMANDS_MAP = {
     howToUse: '!syncGuildFriends ${guild} - sincroniza friends com a guild atual, removendo quem saiu e adicionando quem entrou',
   },
 
-  '!syncGuildEnemys': {
+  '!syncGuildHunteds': {
     groups: [ADMIN_GROUP_NAME],
     exec: async (teamspeak, msgAsList) => {
       try {
@@ -427,17 +427,17 @@ export const COMMANDS_MAP = {
 
         return {
           ok: true,
-          message: `✅ Sync de enemys da guild ${guildName} concluído. Adicionados: ${result.added}. Removidos: ${result.removed}. Total na guild: ${result.total}.`,
+          message: `✅ Sync de hunteds da guild ${guildName} concluído. Adicionados: ${result.added}. Removidos: ${result.removed}. Total na guild: ${result.total}.`,
         };
       } catch (error) {
         console.error(error);
         return {
           ok: false,
-          message: '❌ Erro ao sincronizar a guild de enemys.',
+          message: '❌ Erro ao sincronizar a guild de hunteds.',
         };
       }
     },
-    howToUse: '!syncGuildEnemys ${guild} - sincroniza enemys com a guild atual, removendo quem saiu e adicionando quem entrou',
+    howToUse: '!syncGuildHunteds ${guild} - sincroniza hunteds com a guild atual, removendo quem saiu e adicionando quem entrou',
   },
 
   '!cleannoguild': {
@@ -453,18 +453,18 @@ export const COMMANDS_MAP = {
             message: `🧹 Limpeza concluída: ${res.deletedCount} friends avulsos removidos.`,
           };
         }
-        if (subType === 'enemy' || subType === 'enemies') {
+        if (subType === 'enemy' || subType === 'enemies' || subType === 'hunted' || subType === 'hunteds') {
           const res = await removeCharactersWithoutGuild('enemy');
           return {
             ok: true,
-            message: `🧹 Limpeza concluída: ${res.deletedCount} enemies avulsos removidos.`,
+            message: `🧹 Limpeza concluída: ${res.deletedCount} hunteds avulsos removidos.`,
           };
         }
         const resFriend = await removeCharactersWithoutGuild('friend');
-        const resEnemy = await removeCharactersWithoutGuild('enemy');
+        const resHunted = await removeCharactersWithoutGuild('enemy');
         return {
           ok: true,
-          message: `🧹 Limpeza concluída: ${resFriend.deletedCount} friends e ${resEnemy.deletedCount} enemies avulsos removidos.`,
+          message: `🧹 Limpeza concluída: ${resFriend.deletedCount} friends e ${resHunted.deletedCount} hunteds avulsos removidos.`,
         };
       } catch (error) {
         console.error(error);
@@ -474,7 +474,7 @@ export const COMMANDS_MAP = {
         };
       }
     },
-    howToUse: '!cleannoguild [friend|enemy] - Limpa cadastros avulsos sem guild (sem argumento limpa os dois)',
+    howToUse: '!cleannoguild [friend|hunted] - Limpa cadastros avulsos sem guild (sem argumento limpa os dois)',
   },
 
   '!removeFriend': {
@@ -629,3 +629,17 @@ export const COMMANDS_MAP = {
     howToUse: '!removeModerator ${username}',
   },
 };
+
+// Aliases antigos (enemy) continuam funcionando, mas não aparecem
+// no help: o nome visível agora é hunted/hunteds.
+for (const [alias, target] of Object.entries({
+  '!addEnemy': '!addHunted',
+  '!addEnemysByGuild': '!addHuntedsByGuild',
+  '!removeEnemysByGuild': '!removeHuntedsByGuild',
+  '!removeEnemy': '!removeHunted',
+  '!syncGuildEnemys': '!syncGuildHunteds',
+})) {
+  if (COMMANDS_MAP[target] && !COMMANDS_MAP[alias]) {
+    COMMANDS_MAP[alias] = { ...COMMANDS_MAP[target], howToUse: '' };
+  }
+}

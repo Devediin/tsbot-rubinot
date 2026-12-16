@@ -24,17 +24,16 @@ export const formatHelpMessage = (dbUserGroups = []) => {
 🏆 Top Players - Top 10 por vocação do Infernum por experiência
 🌐 Status dos Mundos - Online, tipo PvP e locked de cada mundo
 💀 Last Deaths - Mortes PvP/PvE do dia (só membros)
-🎯 Hunted Tracker - Inimigos online + exiva (só membros)
+🎯 Hunted Tracker - Hunteds online + exiva (só membros)
 🌍 Transferências - Quem chegou/saiu do mundo (30 dias)
 🚫 Bans - Bans recentes
-⚔️ War - Placar de mortes friend x enemy (só membros)
-📈 EXP de Ontem - EXP feita/perdida friend x enemy no dia anterior (só membros)
+⚔️ War - Placar de mortes friend x hunted (só membros)
 Respawn List / Respawn - Lista e fila de respawn (!resp)
 
 [b]👤 REGISTRO E VISITANTE[/b]
 Sem descrição? Mande por PM pro bot: [b]!desc NomeDoChar[/b] (com makers: [b]!desc NomeDoChar, Maker1, Maker2[/b]). O bot valida no Rubinot e coloca a descrição pra você.
-Membro (Registrado ou staff): descrição no formato [b]Main: NomeDoChar[/b] e, se tiver, [b]Makers: Nome1, Nome2[/b] — pelo !desc ou manual. O bot adiciona esses chars aos Friends sozinho.
-Visitante: acesso temporário por 24h, sem ver Friends/Enemys/Neutrals e sem entrar na lista. Pra renovar, um admin tira e recoloca o grupo Visitante (o prazo recomeça).
+Membro (Registrado ou staff): descrição no formato [b]Main: NomeDoChar[/b] e, se tiver, [b]Makers: Nome1, Nome2[/b] — pelo !desc ou manual. O bot adiciona esses chars sozinho: Main no Friends e Makers no Friends Makers.
+Visitante: acesso temporário por 24h, sem ver Friends/Friends Makers/Hunteds/Neutrals e sem entrar na lista. Pra renovar, um admin tira e recoloca o grupo Visitante (o prazo recomeça).
 
 
 `;

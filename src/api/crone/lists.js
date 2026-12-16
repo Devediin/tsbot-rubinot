@@ -35,6 +35,7 @@ import {
 import WarEvent from '../models/war-event';
 import { syncGuildsTask } from './guild-sync.js';
 import { collectExpSnapshots } from './exp-tracker.js';
+import { ensureListChannel, getDescriptionClassification, splitFriendsByMakers } from '../../utils/listChannels.js';
 
 export const lastDeathKillers = new Map();
 const { WORLD_NAME } = process.env;
@@ -109,7 +110,7 @@ const getVocationEmoji = (vocation = '') => {
 
 const getTypeLabel = (type = '') => {
   if (type === 'friend') return 'FRIEND';
-  if (type === 'enemy') return 'ENEMY';
+  if (type === 'enemy') return 'HUNTED';
   if (type === 'neutral') return 'NEUTRAL';
   return String(type || 'CHAR').toUpperCase();
 };
@@ -152,10 +153,10 @@ const formatDeathMessage = ({ type, characterName, level, killers = [], time }) 
     killers[0]?.name ||
     'unknown';
 
-  const isEnemy = type === 'enemy';
-  const color = isEnemy ? 'red' : 'green';
-  const tag = isEnemy ? '[ENEMY]' : '[FRIEND]';
-  const emoji = isEnemy ? '💀 🔴' : '🛡️ 🟢';
+  const isHunted = type === 'enemy';
+  const color = isHunted ? 'red' : 'green';
+  const tag = isHunted ? '[HUNTED]' : '[FRIEND]';
+  const emoji = isHunted ? '💀 🔴' : '🛡️ 🟢';
   const actionText = 'Morreu para';
 
   let shortMessage = `[b][${deathAge}] [color=${color}]${tag}[/color] ${safeName} ${level}[/b] ${actionText} [b]${pokeKillersText}[/b]`;
@@ -236,7 +237,7 @@ const formatExpDiff = (expDiff) => {
 
 // Rank e experiência total vêm do cache que o EXP tracker já monta
 // a partir dos highscores (snapshot diário pós server save). Assim
-// os canais Friends/Enemies ganham a informação sem nenhuma
+// os canais Friends/Friends Makers/Hunteds ganham a informação sem nenhuma
 // requisição nova: nada de consultar cada personagem a cada 30s
 // nem aumentar a pressão no Cloudflare. Personagem fora do snapshot
 // (ex.: fora das páginas coletadas) simplesmente não mostra o trecho.
@@ -593,12 +594,12 @@ const processRubinotGlobalDeaths = async (teamspeak, enemyCharacters = [], frien
       if (!victimName) continue;
 
       const victimLower = victimName.toLowerCase();
-      const isEnemy = enemyMap.has(victimLower);
+      const isHunted = enemyMap.has(victimLower);
       const isFriend = friendMap.has(victimLower);
 
-      if (!isEnemy && !isFriend) continue;
+      if (!isHunted && !isFriend) continue;
 
-      const type = isEnemy ? 'enemy' : 'friend';
+      const type = isHunted ? 'enemy' : 'friend';
       const timestampMs = death.time ? Number(death.time) * 1000 : Date.now();
       const timeIso = new Date(timestampMs).toISOString();
       const cacheKey = getDeathCacheKey({ characterName: victimName, time: timeIso });
@@ -713,7 +714,7 @@ const processDeleteChecks = async (teamspeak, monitoredCharacters = [], onlineNa
       if (deletedAlertedSet.has(charKey)) continue;
       deletedAlertedSet.add(charKey);
 
-      const tag = charType === 'enemy' ? 'ENEMY' : 'FRIEND';
+      const tag = charType === 'enemy' ? 'HUNTED' : 'FRIEND';
       const pokeMsg = `⚠️ [DELETE] [${tag}] ${charName} nao existe mais no Rubinot!`.substring(0, 100);
       const pmMsg = `[color=#FF0000]━━━━━━━━━━━━━━━━━━━━━━━━━━━━[/color]\n⚠️ [b][color=#FF0000]ALERTA DE DELETE / RENAME[/color][/b]\n[color=#FF0000]━━━━━━━━━━━━━━━━━━━━━━━━━━━━[/color]\nO personagem [b]${charName}[/b] ([b]${tag}[/b]) não foi encontrado no Rubinot!\nStatus: [b][color=#FF0000]DELETADO OU MUDOU DE NOME[/color][/b]\n[color=#FF0000]━━━━━━━━━━━━━━━━━━━━━━━━━━━━[/color]`;
 
@@ -802,7 +803,7 @@ export const startTasks = (teamspeak) => {
 
   // TAREFA LENTA: a cada 30 segundos.
   // Tudo que NÃO é morte/level-up: foco, trackers, delete, sync de
-  // grupos de registro, canais Friends/Enemies e mover AFK. Busca a
+  // grupos de registro, canais Friends/Friends Makers/Hunteds e mover AFK. Busca a
   // lista online por conta própria (cache de 5s da API ajuda quando
   // coincide com um ciclo da fastTask).
   // O delete fica AQUI, não na fastTask: cada checagem são 2 chamadas
@@ -856,13 +857,14 @@ export const startTasks = (teamspeak) => {
         await syncRegistrationGroups(teamspeak);
 
         const enemyOnlineOfflineData = await generateDescription(getOnlineCharacters(playersOnline, enemyCharacters));
-        const friendOnlineOfflineData = await generateDescription(getOnlineCharacters(playersOnline, friendCharacters));
+        const descriptionClassification = await getDescriptionClassification(teamspeak);
+        const { mainFriends, makerFriends } = splitFriendsByMakers(friendCharacters, descriptionClassification);
+        const friendOnlineOfflineData = await generateDescription(getOnlineCharacters(playersOnline, mainFriends));
+        const makerOnlineOfflineData = await generateDescription(getOnlineCharacters(playersOnline, makerFriends));
 
-        const channelLists = await teamspeak.channelList();
-        const channelListsName = channelLists.map(({ propcache }) => propcache.channel_name);
-
-        await updateChannel(teamspeak, 'enemy', enemyOnlineOfflineData, channelListsName);
-        await updateChannel(teamspeak, 'friend', friendOnlineOfflineData, channelListsName);
+        await ensureListChannel(teamspeak, 'friend', friendOnlineOfflineData, { rubinotPrefix: true });
+        await ensureListChannel(teamspeak, 'friend-makers', makerOnlineOfflineData, { rubinotPrefix: true });
+        await ensureListChannel(teamspeak, 'enemy', enemyOnlineOfflineData, { rubinotPrefix: true });
         // Visitante (subscribe 10) não vê as listas: subscribe 20.
         await protectListChannels(teamspeak);
 
@@ -964,7 +966,7 @@ export const startTasks = (teamspeak) => {
     // Lê SÓ o registro sync_guilds (não o guildName dos personagens).
     // Uma guild real que aparece no cadastro de um amigo NUNCA vira alvo
     // do sync por acidente — só entra no registro quem foi adicionado
-    // por guild (!addFriendsByGuild / !addEnemysByGuild).
+    // por guild (!addFriendsByGuild / !addHuntedsByGuild).
     const friendGuilds = await getSyncGuilds('friend');
     const enemyGuilds = await getSyncGuilds('enemy');
 

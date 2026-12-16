@@ -4,7 +4,7 @@
 // Regras (decisão do Edson):
 // - Visitante: acesso temporário por 24h. Vê Daily Info/Bazaar/Top
 //   Players/Status/Help e entra em voz, mas NÃO vê as listas
-//   Friends/Enemys/Neutrals (subscribe 20 nesses canais; Visitante
+//   Friends/Friends Makers/Hunteds/Neutrals (subscribe 20 nesses canais; Visitante
 //   tem subscribe 10) e nunca entra na lista de friends.
 // - Membro de confiança (Registrado/Registrada ou staff: branco,
 //   Server Admin, Admin, Leader, Bot Admin, Bot Moderator, Movedor):
@@ -13,7 +13,7 @@
 //   sozinho. Spy, Visitante e Sem Descricao sozinhos NÃO entram;
 //   vocação/level sozinhos também não (o bot dá esses grupos pra
 //   qualquer um com Main: na descrição, inclusive spy).
-// - Enemy/type bot nunca vira friend sozinho: alerta Bot Admin.
+// - Hunted/type bot nunca vira friend sozinho: alerta Bot Admin.
 // - Sem auto-remoção de friend, nunca.
 // - Expiração do Visitante fica no Mongo (visitor_expiry), então o
 //   relógio sobrevive a restart do bot. Renovar = admin tira e
@@ -198,11 +198,11 @@ async function ensureGroupPowers(teamspeak, specs) {
 
 export function isListChannelName(name) {
   const clean = String(name || '').replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-  return /(^|\s)(rubinot\s+)?(friends|enemys|enemies|neutrals)(\s|\(|$)/.test(clean)
+  return /(^|\s)(rubinot\s+)?(friends makers|friends|hunteds|enemys|enemies|neutrals)(\s|\(|$)/.test(clean)
     || /(^|\s)(rubinot\s+)?neutrals page \d+/.test(clean);
 }
 
-// Listas (Friends/Enemys/Neutrals+páginas) ficam subscribe 20 +
+// Listas (Friends/Friends Makers/Hunteds/Neutrals+páginas) ficam subscribe 20 +
 // join 99: Registrado (subscribe 20) vê, Visitante (10) não vê,
 // ninguém entra. Autocura se alguém baixar; só edita se diferente.
 export function protectListChannels(teamspeak) {
@@ -395,9 +395,9 @@ async function processVisitors(teamspeak, groups, onlineClients) {
           { upsert: true }
         );
         console.log('[AUTO-REGISTRO] Visitante "' + nickname + '" concedido até ' + formatDateTime(expiresAt) + ' (24h).');
-        await pmBotAdmins(onlineClients, botAdminSgid, '👤 Visitante [b]' + nickname + '[/b] até [b]' + formatDateTime(expiresAt) + '[/b] (24h, sem ver Friends/Enemys/Neutrals).');
+        await pmBotAdmins(onlineClients, botAdminSgid, '👤 Visitante [b]' + nickname + '[/b] até [b]' + formatDateTime(expiresAt) + '[/b] (24h, sem ver Friends/Friends Makers/Hunteds/Neutrals).');
         if (onlineClient) {
-          await pmClient(onlineClient, '👤 Você está como [b]Visitante[/b] até [b]' + formatDateTime(expiresAt) + '[/b]. Nesse período você não vê as listas Friends/Enemys/Neutrals. Pra continuar depois, peça registro a um Leader ou Admin.');
+          await pmClient(onlineClient, '👤 Você está como [b]Visitante[/b] até [b]' + formatDateTime(expiresAt) + '[/b]. Nesse período você não vê as listas Friends/Friends Makers/Hunteds/Neutrals. Pra continuar depois, peça registro a um Leader ou Admin.');
         }
       } else if (decision === 'warn') {
         if (onlineClient) {
