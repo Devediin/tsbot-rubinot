@@ -194,11 +194,50 @@ const splitByProfessions = (onlineCharacters = []) => {
   return { eks, ems, rps, eds, mss, nons };
 };
 
+
+// --- TEMPO ONLINE RESETA NO SERVER SAVE (10:00 America/Sao_Paulo) ---
+// O Rubinot desconecta todo mundo no server save. Sessão que começou
+// antes das 10:00 NÃO pode atravessar: quem continua online depois
+// conta a partir das 10:00, nunca da sessão anterior. Isso vale na
+// exibição (cap defensivo) e na persistência (syncOnlineTrackers
+// corrige o firstSeenOnline gravado). Restart do bot não inventa
+// tempo: firstSeenOnline persistido depois das 10:00 é mantido;
+// anterior às 10:00 é limitado às 10:00.
+const SERVER_SAVE_HOUR_SP = 10;
+
+const getServerSaveStart = (now = new Date()) => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+  const get = (type) => Number(parts.find((p) => p.type === type).value);
+  // Horário de parede em SP tratado como UTC só pra medir o offset.
+  const wallAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
+  const offsetMs = wallAsUtc - Math.floor(now.getTime() / 1000) * 1000;
+  let saveWall = Date.UTC(get('year'), get('month') - 1, get('day'), SERVER_SAVE_HOUR_SP, 0, 0);
+  if (wallAsUtc < saveWall) saveWall -= 24 * 60 * 60 * 1000;
+  return new Date(saveWall - offsetMs);
+};
+
+const getEffectiveOnlineStart = (firstSeenOnline, now = new Date()) => {
+  if (!firstSeenOnline) return null;
+  const firstSeen = new Date(firstSeenOnline);
+  if (Number.isNaN(firstSeen.getTime())) return null;
+  const saveStart = getServerSaveStart(now);
+  const effective = firstSeen > saveStart ? firstSeen : saveStart;
+  return effective > now ? now : effective;
+};
+
+const getOnlineMinutes = (firstSeenOnline, now = new Date()) => {
+  const start = getEffectiveOnlineStart(firstSeenOnline, now);
+  if (!start) return 0;
+  return Math.max(0, Math.floor((now.getTime() - start.getTime()) / 60000));
+};
+
 const formatOnlineDuration = (firstSeenOnline) => {
-  if (!firstSeenOnline) return '0m';
-  const start = moment(firstSeenOnline);
-  const now = moment();
-  const totalMinutes = now.diff(start, 'minutes');
+  const totalMinutes = getOnlineMinutes(firstSeenOnline);
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
   if (hours <= 0) return `${minutes}m`;
@@ -270,7 +309,7 @@ const buildCharacterDescription = async ({ name, vocation, level }, isNeutral = 
     const tracker = trackerByName ? trackerByName.get(String(name).toLowerCase()) : null;
     const firstSeen = tracker ? tracker.firstSeenOnline : null;
     const duration = firstSeen ? formatOnlineDuration(firstSeen) : '0m';
-    const totalMinutes = firstSeen ? moment().diff(moment(firstSeen), 'minutes') : 0;
+    const totalMinutes = getOnlineMinutes(firstSeen);
     const flag = totalMinutes >= BOT_FLAG_MINUTES ? '[color=red][b]⚠ POSSÍVEL BOT[/b][/color] ' : '';
     return `${flag}${getVocationLabel({ vocation })} - ${level} - ${name} - ${duration}\n`;
   }
@@ -361,6 +400,26 @@ const syncOnlineTrackers = async (playersOnline = []) => {
       { name: { $nin: [...onlineNames] }, isOnline: true },
       { $set: { isOnline: false, firstSeenOnline: null, lastSeenOnline: now } }
     );
+
+    // Cap do server save: quem está online agora mas com
+    // firstSeenOnline anterior às 10:00 (sessão atravessou o save,
+    // lista da API ficou velha durante a queda, ou bot reiniciou)
+    // tem o início corrigido pras 10:00 no banco. Quem entrou
+    // depois das 10:00 mantém o horário real. Roda todo ciclo;
+    // depois da correção não casa mais ninguém até o próximo save.
+    try {
+      const saveStart = getServerSaveStart(now);
+      const capped = await OnlineTracker.updateMany(
+        { name: { $in: [...onlineNames] }, isOnline: true, firstSeenOnline: { $lt: saveStart } },
+        { $set: { firstSeenOnline: saveStart } }
+      );
+      const cappedCount = capped && typeof capped.modifiedCount === 'number' ? capped.modifiedCount : 0;
+      if (cappedCount > 0) {
+        console.log(`[TEMPO ONLINE] ${cappedCount} sessão(ões) anterior(es) ao server save limitada(s) às 10:00 (America/Sao_Paulo) — tempo online não atravessa o save.`);
+      }
+    } catch (capErr) {
+      console.error('[TEMPO ONLINE] Erro limitando sessões ao server save:', capErr.message || capErr);
+    }
 
     // Cura única dos firstSeenOnline corrompidos: neutro online agora
     // pode ter firstSeenOnline de semanas atrás (nunca foi marcado

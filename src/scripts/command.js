@@ -18,6 +18,47 @@ import TibiaAPI from '../api/tibia/index.js';
 import { claimRespawn, findRespawn, formatRespawnBoard, formatRespawnClaimed, formatRespawnQueued, formatRespawnReleased, formatRespawnRenewed, formatTimeBRT, getOnlineTsIds, getRespawnBoard, getRespawnCollection, releaseOwnRespawn, releaseRespawn } from '../utils/respawns.js';
 import { updateRespawnChannels } from './respawn-checker.js';
 
+// --- TEMPO ONLINE RESETA NO SERVER SAVE (10:00 America/Sao_Paulo) ---
+// O Rubinot desconecta todo mundo no server save. Sessão que começou
+// antes das 10:00 NÃO pode atravessar: quem continua online depois
+// conta a partir das 10:00, nunca da sessão anterior. Isso vale na
+// exibição (cap defensivo) e na persistência (syncOnlineTrackers
+// corrige o firstSeenOnline gravado). Restart do bot não inventa
+// tempo: firstSeenOnline persistido depois das 10:00 é mantido;
+// anterior às 10:00 é limitado às 10:00.
+const SERVER_SAVE_HOUR_SP = 10;
+
+const getServerSaveStart = (now = new Date()) => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+  const get = (type) => Number(parts.find((p) => p.type === type).value);
+  // Horário de parede em SP tratado como UTC só pra medir o offset.
+  const wallAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
+  const offsetMs = wallAsUtc - Math.floor(now.getTime() / 1000) * 1000;
+  let saveWall = Date.UTC(get('year'), get('month') - 1, get('day'), SERVER_SAVE_HOUR_SP, 0, 0);
+  if (wallAsUtc < saveWall) saveWall -= 24 * 60 * 60 * 1000;
+  return new Date(saveWall - offsetMs);
+};
+
+const getEffectiveOnlineStart = (firstSeenOnline, now = new Date()) => {
+  if (!firstSeenOnline) return null;
+  const firstSeen = new Date(firstSeenOnline);
+  if (Number.isNaN(firstSeen.getTime())) return null;
+  const saveStart = getServerSaveStart(now);
+  const effective = firstSeen > saveStart ? firstSeen : saveStart;
+  return effective > now ? now : effective;
+};
+
+const getOnlineMinutes = (firstSeenOnline, now = new Date()) => {
+  const start = getEffectiveOnlineStart(firstSeenOnline, now);
+  if (!start) return 0;
+  return Math.max(0, Math.floor((now.getTime() - start.getTime()) / 60000));
+};
+
 const tibiaAPI = new TibiaAPI();
 
 // !desc pelo bot (sem portal): guest não tem poder de colocar a
@@ -367,10 +408,7 @@ Log inválido ou incompleto.`
         if (tracker?.isOnline) {
           status = 'Online';
 
-          const diff = moment().diff(
-            moment(tracker.firstSeenOnline),
-            'minutes'
-          );
+          const diff = getOnlineMinutes(tracker.firstSeenOnline);
 
           onlineTime =
             Math.floor(diff / 60) > 0
