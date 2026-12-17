@@ -2668,12 +2668,22 @@ const runHuntedCycle = async (teamspeak) => {
         { $set: { key: 'hunted-state', lastSeen: huntedLastSeen, events: huntedEvents, onlineSince: huntedPrevOnlineSince, updatedAt: new Date() } },
         { upsert: true }).catch(() => {});
     }
-    await ensureInfoChannel(teamspeak, {
-      needle: 'hunted', channelName: HUNTED_CHANNEL_NAME, label: 'Hunted Tracker',
+    // Needle completo de propósito: 'hunted' sozinho casa primeiro
+    // com o canal Rubinot Hunteds (que vem antes na árvore) e a
+    // descrição do tracker ia parar no canal errado, onde a lista
+    // de online sobrescrevia — tracker congelado desde a renomeação
+    // Enemys -> Hunteds em 2026-12-16 18:24:57.
+    const huntedChannel = await ensureInfoChannel(teamspeak, {
+      needle: 'hunted tracker', channelName: HUNTED_CHANNEL_NAME, label: 'Hunted Tracker',
       description: buildHuntedDescription(hunted, huntedEvents),
+      anchorExactNeedles: ['rubinot hunteds', 'hunteds'],
       anchorNeedles: ['hunteds', 'enemys', 'daily info'], anchorLabel: 'Hunteds',
       state: huntedChannelState, subscribePower: MEMBER_CHANNEL_SUBSCRIBE_POWER,
     });
+    if (huntedChannel && huntedChannel.cid) {
+      console.log('[HUNTED] Tracker atualizado no canal cid ' + huntedChannel.cid
+        + ': ' + enemiesOnline.length + '/' + hunted.length + ' online.');
+    }
   } catch (e) {
     console.error('[HUNTED] Erro no ciclo:', e.message || e);
   } finally { huntedCycleRunning = false; }
