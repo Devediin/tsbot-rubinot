@@ -51,7 +51,7 @@ router.get('/online', async (req, res) => {
 
       if (tracker?.isOnline) {
         const resp = await axios.get(
-          `https://api.tibiadata.com/v4/character/${encodeURIComponent(char.characterName)}`
+          `https://api.tibiadata.com/v5/character/${encodeURIComponent(char.characterName)}`
         );
 
         const info = resp.data.character.character;

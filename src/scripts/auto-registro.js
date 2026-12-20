@@ -197,14 +197,19 @@ async function ensureGroupPowers(teamspeak, specs) {
 }
 
 export function isListChannelName(name) {
-  const clean = String(name || '').replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  const clean = String(name || '').replace(/\[[^\]]*\]/g, ' ').replace(/[^\p{L}\p{N}\s()/]/gu, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
   return /(^|\s)(rubinot\s+)?(friends makers|friends|hunteds|enemys|enemies|neutrals)(\s|\(|$)/.test(clean)
-    || /(^|\s)(rubinot\s+)?neutrals page \d+/.test(clean);
+    || /(^|\s)(rubinot\s+)?neutrals page \d+/.test(clean)
+    || clean === 'respawn'
+    || clean === 'respawn list';
 }
 
-// Listas (Friends/Friends Makers/Hunteds/Neutrals+páginas) ficam subscribe 20 +
-// join 99: Registrado (subscribe 20) vê, Visitante (10) não vê,
-// ninguém entra. Autocura se alguém baixar; só edita se diferente.
+// Listas (Friends/Friends Makers/Hunteds/Neutrals+páginas/Respawn)
+// ficam subscribe 20 + join 99: Registrado (subscribe 20) vê,
+// Visitante (10) e Sem Descricao (1) não veem, ninguém entra.
+// Igual ao SPK: channelSetPerm, porque channeledit ignora
+// channel_needed_* e já deu "invalid parameter" no Rubinot.
+// Spacer: só subscribe. Autocura idempotente, erro 1x por canal.
 export function protectListChannels(teamspeak) {
   const run = async () => {
     if (!teamspeak) return;
@@ -213,53 +218,31 @@ export function protectListChannels(teamspeak) {
       const cid = num(prop(channel, ['cid']));
       const name = String(prop(channel, ['channel_name', 'name']) || '');
       if (!cid || !isListChannelName(name)) continue;
-
-      let subscribe = num(prop(channel, ['channel_needed_subscribe_power']));
-      let join = num(prop(channel, ['channel_needed_join_power']));
-      if (subscribe === null || join === null) {
-        try {
-          const perms = TeamSpeak.toArray(await query(() => teamspeak.channelPermList(cid, true)));
-          const find = (permName) => {
-            const found = perms.find((p) => p.permsid === permName || p.permname === permName);
-            return found ? num(found.permvalue) : null;
-          };
-          if (subscribe === null) subscribe = find('i_channel_needed_subscribe_power');
-          if (join === null) join = find('i_channel_needed_join_power');
-        } catch (error) {
-          console.error('[AUTO-REGISTRO] Erro lendo poderes do canal "' + name + '":', error.message || error);
-          continue;
-        }
-      }
-
-      const editParams = {};
-      if (subscribe !== LIST_CHANNEL_SUBSCRIBE_POWER) {
-        editParams.channel_needed_subscribe_power = LIST_CHANNEL_SUBSCRIBE_POWER;
-      }
-      // Spacer não aceita join power (invalid parameter) e ninguém
-      // entra num spacer mesmo: só subscribe protege a página.
       const isSpacer = /^\[(c|l|r)spacer\]/i.test(name.trim());
-      if (!isSpacer && join !== LIST_CHANNEL_JOIN_POWER) {
-        editParams.channel_needed_join_power = LIST_CHANNEL_JOIN_POWER;
-      }
-      if (Object.keys(editParams).length > 0) {
-        try {
-          await query(() => teamspeak.channelEdit(cid, editParams));
+      try {
+        const perms = TeamSpeak.toArray(await query(() => teamspeak.channelPermList(cid, true)));
+        const find = (permName) => {
+          const found = perms.find((p) => p.permsid === permName || p.permname === permName);
+          return found ? num(found.permvalue) : null;
+        };
+        const changes = [];
+        if (find('i_channel_needed_subscribe_power') !== LIST_CHANNEL_SUBSCRIBE_POWER) {
+          changes.push(['i_channel_needed_subscribe_power', LIST_CHANNEL_SUBSCRIBE_POWER]);
+        }
+        if (!isSpacer && find('i_channel_needed_join_power') !== LIST_CHANNEL_JOIN_POWER) {
+          changes.push(['i_channel_needed_join_power', LIST_CHANNEL_JOIN_POWER]);
+        }
+        for (const [permName, value] of changes) {
+          await query(() => teamspeak.channelSetPerm(cid, permName, value));
+        }
+        if (changes.length > 0) {
           console.log('[AUTO-REGISTRO] Canal de lista "' + name + '" protegido (subscribe ' + LIST_CHANNEL_SUBSCRIBE_POWER + (isSpacer ? ', spacer' : ', join ' + LIST_CHANNEL_JOIN_POWER) + ').');
-        } catch (error) {
-          // Se o servidor recusar o pacote, tenta só o subscribe,
-          // que é o que esconde a lista do Visitante.
-          let recovered = false;
-          if (editParams.channel_needed_subscribe_power !== undefined && editParams.channel_needed_join_power !== undefined) {
-            try {
-              await query(() => teamspeak.channelEdit(cid, { channel_needed_subscribe_power: LIST_CHANNEL_SUBSCRIBE_POWER }));
-              recovered = true;
-              console.log('[AUTO-REGISTRO] Canal de lista "' + name + '" protegido só no subscribe ' + LIST_CHANNEL_SUBSCRIBE_POWER + ' (servidor recusou join power).');
-            } catch (_) {}
-          }
-          if (!recovered && !protectErrorLogged.has(cid)) {
-            protectErrorLogged.add(cid);
-            console.error('[AUTO-REGISTRO] Erro protegendo canal "' + name + '":', error.message || error);
-          }
+        }
+        protectErrorLogged.delete(cid);
+      } catch (error) {
+        if (!protectErrorLogged.has(cid)) {
+          protectErrorLogged.add(cid);
+          console.error('[AUTO-REGISTRO] Erro protegendo canal "' + name + '":', error.message || error);
         }
       }
     }

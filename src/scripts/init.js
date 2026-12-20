@@ -16,7 +16,7 @@ export default async (props = {}) => {
   const serverport = Number(process.env.TS3_SERVER_PORT || process.env.SERVER_PORT || 9987);
   const username = process.env.TS3_USERNAME || process.env.LOGIN_NAME || 'serveradmin';
   const password = process.env.TS3_PASSWORD || process.env.PASSWORD;
-  const nickname = process.env.TS3_NICKNAME || BOT_NAME || 'RubinotBot';
+  const nickname = process.env.TS3_NICKNAME || BOT_NAME || 'SPK | RubinOT';
 
   console.log(`[TS3 CONFIG] Host: ${host}:${queryport} | ServerPort: ${serverport} | User: ${username} | PassPresente: ${!!password} | Nick: ${nickname}`);
 

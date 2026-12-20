@@ -120,6 +120,32 @@ export function desiredListChannelName(type, onlineCount, totalCount, useRubinot
   return '[cspacer]' + prefix + label + ' (' + onlineCount + '/' + totalCount + ')';
 }
 
+// Título do servidor Rubinot, igual ao SPK (Spektakular Team | 0/16
+// Friends): RubinOT | X/Y Friends | X/Y Hunteds, online/total.
+// Friends conta só mains (makers ficam no Friends Makers e não inflam).
+export function desiredRubinotServerName(friendOnlineCount, friendTotalCount, huntedOnlineCount, huntedTotalCount) {
+  const count = (value) => Math.max(0, Number(value) || 0);
+  return 'RubinOT | ' + count(friendOnlineCount) + '/' + count(friendTotalCount)
+    + ' Friends | ' + count(huntedOnlineCount) + '/' + count(huntedTotalCount) + ' Hunteds';
+}
+
+let lastRubinotServerName = null;
+
+export async function updateRubinotServerTitle(teamspeak, friendOnlineCount, friendTotalCount, huntedOnlineCount, huntedTotalCount) {
+  if (!teamspeak || typeof teamspeak.serverEdit !== 'function') return false;
+  const desired = desiredRubinotServerName(friendOnlineCount, friendTotalCount, huntedOnlineCount, huntedTotalCount);
+  if (lastRubinotServerName === desired) return false;
+  try {
+    await teamspeak.serverEdit({ virtualserver_name: desired });
+    lastRubinotServerName = desired;
+    console.log('[TITULO RUBINOT] Servidor: ' + desired);
+    return true;
+  } catch (error) {
+    console.error('[TITULO RUBINOT] Erro editando nome do servidor:', error.message || error);
+    return false;
+  }
+}
+
 async function applyListChannelPerms(teamspeak, cid) {
   if (!cid || typeof teamspeak.channelSetPerm !== 'function') return;
   try {
@@ -215,13 +241,24 @@ export async function ensureListChannel(teamspeak, type, onlineData = {}, option
 // Descrições de TODOS os usuários do TS (banco de clients), não só
 // quem está online agora: sem isso o maker voltava pra Friends
 // quando o dono deslogava do TS. Cache de 10 min, sequencial, sem
-// pedido ao tibia.com. Se o banco de clients falhar, cai pras
-// descrições de quem está online e mantém o cache anterior.
-let classificationCache = { at: 0, value: { mains: new Set(), makers: new Set() } };
-let classificationInFlight = null;
+// pedido externo. Se o banco de clients falhar, cai pras descrições
+// de quem está online e mantém o cache anterior.
+//
+// A mesma leitura alimenta duas coisas, sem ler o TS duas vezes:
+// 1) a classificação mains/makers das listas (comportamento atual);
+// 2) os "donos declarados" do !scan: por cliente do TS, o Main e os
+//    Makers que ELE declarou na própria descrição. Declaração não
+//    prova posse do char nem mesma conta — é só o que está escrito.
+let descriptionCache = {
+  at: 0,
+  complete: false,
+  owners: [],
+  classification: { mains: new Set(), makers: new Set() },
+};
+let descriptionInFlight = null;
 const CLASSIFICATION_TTL_MS = 600000;
 
-async function readClientDescription(teamspeak, cldbid) {
+async function readClientDbInfo(teamspeak, cldbid) {
   let info = null;
   if (typeof teamspeak.execute === 'function') {
     info = await teamspeak.execute('clientdbinfo', { cldbid: Number(cldbid) });
@@ -230,13 +267,39 @@ async function readClientDescription(teamspeak, cldbid) {
   } else if (typeof teamspeak.clientDbInfo === 'function') {
     info = await teamspeak.clientDbInfo(Number(cldbid));
   }
-  const row = toArray(info)[0] || info || {};
-  return String(prop(row, ['client_description', 'description']) || '');
+  return toArray(info)[0] || info || {};
 }
 
-async function fetchClassification(teamspeak) {
+const ownerKey = (cldbid, nickname, description) => (cldbid
+  ? 'db:' + Number(cldbid)
+  : 'nick:' + lowerName(nickname) + '|' + String(description || ''));
+
+async function fetchDescriptionData(teamspeak) {
   const descriptions = [];
+  const ownersByKey = new Map();
   let dbOk = false;
+
+  const remember = ({ cldbid, nickname, description, onlineTs }) => {
+    const desc = String(description || '');
+    if (desc) descriptions.push(desc);
+    const key = ownerKey(cldbid, nickname, desc);
+    const existing = ownersByKey.get(key);
+    if (existing) {
+      if (nickname) existing.nickname = cleanName(nickname);
+      if (desc) existing.description = desc;
+      if (onlineTs) existing.onlineTs = true;
+      return existing;
+    }
+    const owner = {
+      cldbid: cldbid ? Number(cldbid) : null,
+      nickname: cleanName(nickname) || 'sem nick',
+      description: desc,
+      onlineTs: Boolean(onlineTs),
+    };
+    ownersByKey.set(key, owner);
+    return owner;
+  };
+
   try {
     if (typeof teamspeak.clientDBList === 'function') {
       let start = 0;
@@ -245,14 +308,16 @@ async function fetchClassification(teamspeak) {
         const page = toArray(await teamspeak.clientDBList(start, pageSize, false));
         for (const client of page) {
           const cldbid = prop(client, ['cldbid', 'client_database_id']);
-          const direct = prop(client, ['client_description', 'description']);
-          if (direct) descriptions.push(String(direct));
-          else if (cldbid) {
+          let nickname = prop(client, ['client_nickname', 'nickname']);
+          let description = prop(client, ['client_description', 'description']);
+          if (!description && cldbid) {
             try {
-              const description = await readClientDescription(teamspeak, cldbid);
-              if (description) descriptions.push(description);
+              const row = await readClientDbInfo(teamspeak, cldbid);
+              description = prop(row, ['client_description', 'description']);
+              nickname = nickname || prop(row, ['client_nickname', 'nickname']);
             } catch (_) {}
           }
+          if (description) remember({ cldbid, nickname, description, onlineTs: false });
         }
         dbOk = true;
         if (page.length < pageSize) break;
@@ -270,41 +335,118 @@ async function fetchClassification(teamspeak) {
       if (!clid || typeof teamspeak.clientInfo !== 'function') continue;
       try {
         const info = toArray(await teamspeak.clientInfo(clid))[0] || {};
-        const description = prop(info, ['client_description', 'description']);
-        if (description) descriptions.push(String(description));
+        const description = prop(info, ['client_description', 'description'])
+          || prop(client, ['client_description', 'description']);
+        const cldbid = prop(info, ['client_database_id', 'cldbid'])
+          || prop(client, ['client_database_id', 'cldbid']);
+        const nickname = prop(info, ['client_nickname', 'nickname'])
+          || prop(client, ['client_nickname', 'nickname']);
+        if (description || cldbid) {
+          remember({ cldbid, nickname, description, onlineTs: true });
+        }
       } catch (_) {}
     }
   } catch (_) {}
-  if (!dbOk && descriptions.length === 0 && classificationCache.at > 0) {
-    return classificationCache.value;
+  if (!dbOk && descriptions.length === 0 && descriptionCache.at > 0) {
+    return descriptionCache;
   }
-  return classifyDescriptions(descriptions);
+  const owners = [];
+  for (const owner of ownersByKey.values()) {
+    const main = extractMainFromDescription(owner.description);
+    const makers = extractMakersFromDescription(owner.description)
+      .filter((name) => lowerName(name) !== lowerName(main));
+    if (!main && makers.length === 0) continue;
+    owners.push({
+      cldbid: owner.cldbid,
+      nickname: owner.nickname,
+      onlineTs: owner.onlineTs,
+      main,
+      makers,
+    });
+  }
+  return {
+    at: Date.now(),
+    // complete=false: banco de clients não leu; só quem está online
+    // foi visto. Ausência de vínculo NÃO é conclusiva nesse caso.
+    complete: dbOk,
+    owners,
+    classification: classifyDescriptions(descriptions),
+  };
 }
 
-export async function getDescriptionClassification(teamspeak) {
-  if (!teamspeak) return classificationCache.value;
-  if (Date.now() - classificationCache.at < CLASSIFICATION_TTL_MS) return classificationCache.value;
-  if (!classificationInFlight) {
-    classificationInFlight = fetchClassification(teamspeak)
+async function getDescriptionData(teamspeak) {
+  if (!teamspeak) return descriptionCache;
+  if (Date.now() - descriptionCache.at < CLASSIFICATION_TTL_MS) return descriptionCache;
+  if (!descriptionInFlight) {
+    descriptionInFlight = fetchDescriptionData(teamspeak)
       .then((value) => {
-        classificationCache = { at: Date.now(), value };
-        console.log('[LISTAS] Descrições TS: ' + value.mains.size + ' main(s), '
-          + value.makers.size + ' maker(s) registrado(s).');
+        descriptionCache = value;
+        console.log('[LISTAS] Descrições TS: ' + value.classification.mains.size + ' main(s), '
+          + value.classification.makers.size + ' maker(s) registrado(s).');
         return value;
       })
       .catch((error) => {
         console.error('[LISTAS] Erro lendo descrições do TS:', error.message || error);
-        return classificationCache.value;
+        return descriptionCache;
       })
-      .finally(() => { classificationInFlight = null; });
+      .finally(() => { descriptionInFlight = null; });
   }
-  return classificationInFlight;
+  return descriptionInFlight;
+}
+
+export async function getDescriptionClassification(teamspeak) {
+  const data = await getDescriptionData(teamspeak);
+  return data.classification;
+}
+
+// Donos declarados pra o !scan (staff, só PM). complete=false
+// significa leitura parcial: quem chamou não pode afirmar que não
+// existe vínculo, só que não achou no que conseguiu ler.
+export async function getDescriptionOwners(teamspeak) {
+  const data = await getDescriptionData(teamspeak);
+  return { owners: data.owners, complete: data.complete };
+}
+
+// Scan puro a partir das declarações: quem declarou o char (como
+// Main ou Maker) e quais outros chars a mesma declaração lista.
+// Nome exato, sem substring. Não infere nada por nick/guild/horário
+// e não afirma mesma conta: devolve só o que está declarado.
+export function buildDeclaredScan(owners = [], characterName = '') {
+  const key = lowerName(characterName);
+  const declaredOwners = [];
+  const linkedByKey = new Map();
+  if (!key) return { declaredOwners, linkedNames: [] };
+  for (const owner of owners || []) {
+    const main = owner && owner.main ? cleanName(owner.main) : null;
+    const makers = ((owner && owner.makers) || []).map(cleanName).filter(Boolean);
+    const isMain = main && lowerName(main) === key;
+    const isMaker = makers.some((name) => lowerName(name) === key);
+    if (!isMain && !isMaker) continue;
+    declaredOwners.push({
+      cldbid: owner.cldbid ? Number(owner.cldbid) : null,
+      nickname: cleanName(owner.nickname) || 'sem nick',
+      onlineTs: Boolean(owner.onlineTs),
+      role: isMain ? 'main' : 'maker',
+      main,
+      makers,
+    });
+    for (const name of [main, ...makers]) {
+      if (!name || lowerName(name) === key) continue;
+      if (!linkedByKey.has(lowerName(name))) linkedByKey.set(lowerName(name), name);
+    }
+  }
+  return { declaredOwners, linkedNames: [...linkedByKey.values()] };
 }
 
 // Só pra teste/simulação.
 export function resetDescriptionClassificationCache() {
-  classificationCache = { at: 0, value: { mains: new Set(), makers: new Set() } };
-  classificationInFlight = null;
+  descriptionCache = {
+    at: 0,
+    complete: false,
+    owners: [],
+    classification: { mains: new Set(), makers: new Set() },
+  };
+  descriptionInFlight = null;
 }
 
 // Troca só o texto visível; type/comando interno continua enemy.

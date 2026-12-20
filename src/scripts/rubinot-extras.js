@@ -2419,14 +2419,14 @@ export const buildExpDescription = (expState, monitoredMap, now = moment()) => {
   const previousKey = dateKeys.length > 1 ? dateKeys[dateKeys.length - 2] : null;
   let desc = `${prefixoNatal()}📈 [b]EXP DE ONTEM — ${WORLD}[/b]\n━━━━━━━━━━━━━━━━━━\n`;
   if (!latestKey) {
-    return desc + 'Coletando o primeiro snapshot de EXP dos friend/hunted…\n' +
-      `\nAtualizado ${now.format('DD/MM HH:mm:ss')} • snapshot 1x/dia pós server save`;
+    return desc + 'Coletando EXP dos friend/hunted…\n' +
+      `\nAtualizado ${now.format('DD/MM HH:mm:ss')}`;
   }
   const latest = days[latestKey] || {};
   const previous = previousKey ? (days[previousKey] || {}) : null;
   desc += previous
-    ? `[i]EXP feita/perdida entre os snapshots de ${previousKey} e ${latestKey} (server save 10:00).[/i]\n\n`
-    : `[i]Baseline de ${latestKey} coletada — a EXP de ontem aparece no próximo snapshot (amanhã pós server save).[/i]\n\n`;
+    ? `[i]EXP feita/perdida de ${previousKey} para ${latestKey}.[/i]\n\n`
+    : `[i]EXP de ontem aparece amanhã pós server save.[/i]\n\n`;
   const rows = [];
   for (const [key, entry] of Object.entries(latest.entries || {})) {
     const monitored = monitoredMap && monitoredMap.get(key);
@@ -2446,14 +2446,14 @@ export const buildExpDescription = (expState, monitoredMap, now = moment()) => {
         : `[color=${r.expDiff >= 0 ? 'green' : 'red'}]${formatExpDiffLabel(r.expDiff)}[/color]`;
       const levelLabel = r.levelDiff ? ` (${r.levelDiff > 0 ? '+' : ''}${r.levelDiff} lvl)` : '';
       return `• [b]${sanitize(r.name)}[/b] — lvl ${formatNumberBR(r.level)} ${sanitize(r.vocation || '')} • ${diffLabel}${levelLabel} • rank #${formatNumberBR(r.rank)} • exp ${formatExpShort(r.experience)}`;
-    }).join('\n') : 'Ninguém no snapshot ainda.';
+    }).join('\n') : 'Ninguém ainda.';
     return text;
   };
   desc += section('💚 [b]FRIENDS[/b]', 'friend') + '\n\n' + section('⚔️ [b]HUNTEDS[/b]', 'enemy');
   const missing = monitoredMap ? [...monitoredMap.values()].filter((c) =>
     (c.type === 'friend' || c.type === 'enemy') && c.characterName && !(latest.entries || {})[String(c.characterName).toLowerCase()]) : [];
   if (missing.length) desc += `\n\n⚠️ Fora do highscores coletado: ${missing.map((c) => sanitize(c.characterName)).join(', ')}`;
-  desc += `\n\nSnapshot ${latestKey}${latest.capturedAt ? ' às ' + moment(latest.capturedAt).format('DD/MM HH:mm:ss') : ''} • próximo pós server save\nAtualizado ${now.format('DD/MM HH:mm:ss')}`;
+  desc += `\n\nEXP ${latestKey}${latest.capturedAt ? ' às ' + moment(latest.capturedAt).format('DD/MM HH:mm:ss') : ''} • próximo pós server save\nAtualizado ${now.format('DD/MM HH:mm:ss')}`;
   return desc;
 };
 

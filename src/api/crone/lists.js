@@ -338,7 +338,7 @@ const generateDescription = async (data = {}, isNeutral = false, trackerByName =
   const { eks, ems, rps, eds, mss, nons } = splitByProfessions(online);
   let description = `[b][color=#00AAFF]Online ${online.length}/${dbCharacters.length}[/color][/b]\n`;
   if (!isNeutral) {
-    description += `[size=8][color=#666666]Rank/exp total do snapshot diário; último valor é a exp ganha/perdida no dia anterior.[/color][/size]\n`;
+    description += `[size=8][color=#666666]Rank/exp total; último valor é a exp ganha/perdida no dia anterior.[/color][/size]\n`;
   }
   description = await appendProfessionBlock('🛡️ Elite Knights', eks, description, isNeutral, trackerByName);
   description = await appendProfessionBlock('🥋 Exalted Monks', ems, description, isNeutral, trackerByName);

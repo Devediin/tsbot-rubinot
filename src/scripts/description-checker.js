@@ -1,43 +1,36 @@
 // description-checker.js (Rubinot) — cobra descrição de quem está sem ela.
 //
-// REGRA: quem está no TS3 sem descrição (na prática, quem ainda não
-// se registrou) recebe um poke + uma PM ensinando o !desc pelo bot
-// (guest não tem poder de colocar a própria descrição), e se
-// continuar sem descrição depois de KICK_AFTER_MINUTES é kickado do
-// servidor. Ao voltar sem descrição, o ciclo recomeça (aviso de
-// novo, kick de novo).
+// REGRA igual ao SPK: quem está no TS3 sem descrição recebe poke + PM
+// ensinando o !desc pelo bot (guest não coloca a própria descrição
+// no Rubinot) e, se continuar sem descrição depois de
+// KICK_AFTER_MINUTES, é kickado. Ao voltar sem descrição, o ciclo
+// recomeça do aviso, nunca do kick direto.
 //
-// O grupo "Sem Descricao" é o marcador: o bot coloca nele quem está
-// sem descrição e tira quando a pessoa coloca. O grupo em si não dá
-// nem tira poder nenhum — é só o rótulo.
+// O grupo "Sem Descricao" é o marcador (join/subscribe 1, sem ver
+// listas). Se o grupo sumir ou o cache falhar no boot, o verificador
+// NÃO desliga pra sempre: resolve de novo a cada ciclo e recria o
+// grupo marcador quando ele não existir.
 //
-// QUEM NÃO É COBRADO: ServerQuery, e quem está num grupo de staff
-// ("Server Admin", "Admin", "Leader", "Bot Admin", "Bot Moderator" e
-// o grupo em branco). Os grupos de staff são resolvidos POR NOME
-// pelo cache do TS3 (getGroupId) — nada de sgid hardcoded. Se um nome
-// não existir no cache, ele simplesmente não isenta ninguém.
+// TODOS são cobrados, sem exceção: staff e dono (grupo em branco,
+// Server Admin, Admin, Leader, Bot Admin, Bot Moderator) também são
+// marcados, avisados e kickados se continuarem sem descrição.
+// Só ServerQuery não entra (client_type != 0 nem aparece na lista —
+// é a conexão do próprio bot, não uma pessoa no servidor).
+// Quem coloca a descrição sai do marcador no mesmo ciclo.
 //
-// O grupo "Sem Descricao" precisa existir no TS Rubinot. Se não
-// existir, o verificador loga o erro e fica desligado.
-//
-// Pra mudar o tempo, edite KICK_AFTER_MINUTES (15) aqui em cima.
-// Ligado no init.js, DEPOIS do loadTS3Cache (o cache precisa estar
-// carregado pra resolver os grupos por nome).
+// Ligado no init.js depois do loadTS3Cache. Ciclo de 1 min,
+// sequencial, fail-safe: erro aqui nunca derruba o tsbot-rubinot.
 
 import { TeamSpeak } from 'ts3-nodejs-library';
-import { getGroupId } from '../utils/ts3-resolver.js';
 
 const CHECK_EVERY_MS = 60000;
 const KICK_AFTER_MINUTES = 15;
 const NO_DESC_GROUP_NAME = 'Sem Descricao';
-// Nomes dos grupos de staff (o '' é o grupo em branco). Resolvidos
-// por nome no cache do TS3 — se algum não existir, não isenta ninguém.
-const STAFF_GROUP_NAMES = ['Server Admin', 'Admin', 'Leader', 'Bot Admin', 'Bot Moderator', ''];
 
 const POKE_MSG = '⚠️ Sem descrição! Mande !desc NomeDoChar por PM pro bot ou kick em 15 min.';
 const PM_MSG = `⚠️ Você está sem descrição no TS3!
 
-Pra continuar no servidor, mande por PM pra mim (RubinotBot):
+Pra continuar no servidor, mande por PM pra mim (SPK | RubinOT):
 • !desc NomeDoSeuChar
 • Com makers: !desc NomeDoChar, Maker1, Maker2
 
@@ -47,16 +40,37 @@ Sem descrição você será kickado em 15 minutos. Depois do !desc, peça regist
 const KICK_REASON = 'Sem descrição no TS3 — entre de novo e mande !desc NomeDoChar por PM pro bot.';
 
 let checkerStarted = false;
-let noDescSgid = null;
-// sgids de staff resolvidos por nome no startup (vazio = ninguém isento).
-const staffSgids = new Set();
-// cldbid -> timestamp do aviso (pra kickar só depois do prazo).
+let cycleRunning = false;
+let groupStateLogged = '';
 const warnedAt = new Map();
+const errorLogged = new Set();
 
 const num = (v) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
+
+export function normalizeGroupName(name) {
+  return String(name || '').trim().toLowerCase();
+}
+
+// Staff/dono NÃO é isento: a decisão nem olha grupo/cargo, só se
+// tem descrição e há quanto tempo foi avisado.
+export function decideDescriptionAction({ hasDescription, warnedSince, now }) {
+  if (hasDescription) return 'described';
+  if (!warnedSince) return 'warn';
+  if (now - warnedSince >= KICK_AFTER_MINUTES * 60 * 1000) return 'kick';
+  return 'wait';
+}
+
+function prop(obj, names) {
+  const pc = (obj && obj.propcache) || {};
+  for (const name of names) {
+    if (obj && obj[name] !== undefined) return obj[name];
+    if (pc[name] !== undefined) return pc[name];
+  }
+  return undefined;
+}
 
 function firstInfo(res) {
   const arr = TeamSpeak.toArray(res);
@@ -64,142 +78,168 @@ function firstInfo(res) {
 }
 
 function getDesc(info) {
-  return String((info && (info.client_description || (info.propcache && info.propcache.client_description))) || '').trim();
+  return String(prop(info, ['client_description']) || '').trim();
 }
 
-function getServerGroups(info) {
-  const raw = String((info && (info.client_servergroups || (info.propcache && info.propcache.client_servergroups))) || '');
-  return raw.split(',').map((s) => num(s)).filter((n) => n !== null);
+function logOnce(key, message) {
+  if (errorLogged.has(key)) return;
+  errorLogged.add(key);
+  console.error(message);
+}
+
+async function ensureMarkerPowers(teamspeak, sgid) {
+  const wanted = {
+    i_channel_join_power: 1,
+    i_channel_subscribe_power: 1,
+  };
+  try {
+    const perms = TeamSpeak.toArray(await teamspeak.serverGroupPermList(sgid, true));
+    const current = new Map();
+    for (const perm of perms) {
+      const name = String(perm.permname || perm.permsid || '');
+      if (name) current.set(name, num(perm.permvalue));
+    }
+    for (const [name, value] of Object.entries(wanted)) {
+      if (current.get(name) !== value) {
+        await teamspeak.serverGroupAddPerm(sgid, name, value, 0, 0);
+      }
+    }
+    errorLogged.delete('marker-powers');
+  } catch (error) {
+    logOnce('marker-powers', '[DESC] Erro garantindo poderes do grupo Sem Descricao: ' + (error.message || error));
+  }
+}
+
+async function resolveGroups(teamspeak) {
+  const rawGroups = TeamSpeak.toArray(await teamspeak.serverGroupList());
+  const groups = rawGroups
+    .map((g) => ({
+      sgid: num(prop(g, ['sgid'])),
+      name: String(prop(g, ['name']) || ''),
+      type: num(prop(g, ['type'])),
+    }))
+    .filter((g) => g.sgid !== null && (g.type === 1 || g.type === null));
+
+  const byName = new Map();
+  for (const group of groups) {
+    const key = normalizeGroupName(group.name);
+    if (!byName.has(key)) byName.set(key, group);
+  }
+
+  let marker = byName.get(normalizeGroupName(NO_DESC_GROUP_NAME)) || null;
+  if (!marker) {
+    const created = await teamspeak.serverGroupCreate(NO_DESC_GROUP_NAME, 1);
+    const sgid = num(prop(created, ['sgid']));
+    if (!sgid) throw new Error('serverGroupCreate não devolveu sgid');
+    marker = { sgid, name: NO_DESC_GROUP_NAME, type: 1 };
+    console.log('[DESC] Grupo "' + NO_DESC_GROUP_NAME + '" recriado (sgid ' + sgid + ').');
+  }
+  await ensureMarkerPowers(teamspeak, marker.sgid);
+
+  const state = String(marker.sgid);
+  if (state !== groupStateLogged) {
+    groupStateLogged = state;
+    console.log('[DESC] Grupos resolvidos: Sem Descricao sgid ' + marker.sgid
+      + ' (todos cobrados, staff/dono sem isenção).');
+  }
+  return { markerSgid: marker.sgid };
 }
 
 async function checkDescriptions(teamspeak) {
+  if (cycleRunning) return;
+  cycleRunning = true;
   try {
-    if (!noDescSgid) return;
-
-    const clients = await teamspeak.clientList({ client_type: 0 });
+    const { markerSgid } = await resolveGroups(teamspeak);
+    const clients = TeamSpeak.toArray(await teamspeak.clientList({ client_type: 0 }));
     const onlineDbids = new Set();
-    let noDescMembers = new Set();
+    let markerMembers = new Set();
     try {
-      const members = TeamSpeak.toArray(await teamspeak.serverGroupClientList(noDescSgid));
-      noDescMembers = new Set(members.map((m) => num(m.cldbid)).filter((n) => n !== null));
-    } catch (_) {}
+      const members = TeamSpeak.toArray(await teamspeak.serverGroupClientList(markerSgid));
+      markerMembers = new Set(members.map((m) => num(prop(m, ['cldbid', 'client_database_id']))).filter((n) => n !== null));
+    } catch (error) {
+      logOnce('marker-members', '[DESC] Erro lendo membros do Sem Descricao: ' + (error.message || error));
+    }
 
     for (const client of clients) {
-      const pc = client.propcache || {};
-      const clid = num(pc.clid);
-      const cldbid = num(pc.client_database_id);
-      const nickname = String(pc.client_nickname || 'alguém');
+      const clid = num(prop(client, ['clid']));
+      const cldbid = num(prop(client, ['client_database_id', 'cldbid']));
+      const nickname = String(prop(client, ['client_nickname', 'nickname']) || 'alguém');
       if (!clid || !cldbid) continue;
       onlineDbids.add(cldbid);
 
-      let groups = getServerGroups(pc);
-      if (!groups.length) {
-        try {
-          const info = firstInfo(await teamspeak.clientInfo(clid));
-          groups = getServerGroups(info);
-        } catch (_) {}
-      }
-      if (groups.some((sgid) => staffSgids.has(sgid))) {
-        // Staff não é cobrado. Se carrega o marcador Sem Descricao
-        // (de uma época sem descrição ou antes de virar staff),
-        // tira agora — senão o grupo fica grudado pra sempre.
-        if (noDescMembers.has(cldbid)) {
-          try {
-            await teamspeak.serverGroupDelClient(cldbid, noDescSgid);
-            console.log('[DESC] Tirei "' + nickname + '" (staff) do grupo Sem Descricao.');
-          } catch (_) {}
-        }
-        warnedAt.delete(cldbid);
-        continue;
-      }
-
-      let desc = '';
+      let info;
       try {
-        const info = firstInfo(await teamspeak.clientInfo(clid));
-        desc = getDesc(info);
-      } catch (e) {
+        info = firstInfo(await teamspeak.clientInfo(clid));
+      } catch (_) {
         continue;
       }
+      const action = decideDescriptionAction({
+        hasDescription: Boolean(getDesc(info)),
+        warnedSince: warnedAt.get(cldbid),
+        now: Date.now(),
+      });
 
-      if (desc) {
-        if (noDescMembers.has(cldbid)) {
+      if (action === 'described') {
+        if (markerMembers.has(cldbid)) {
           try {
-            await teamspeak.serverGroupDelClient(cldbid, noDescSgid);
-            console.log('[DESC] Descrição criada — tirei "' + nickname + '" do grupo Sem Descricao.');
-          } catch (_) {}
+            await teamspeak.serverGroupDelClient(cldbid, markerSgid);
+            console.log('[DESC] Tirei "' + nickname + '" do grupo Sem Descricao (descrição criada).');
+            errorLogged.delete('del-' + cldbid);
+          } catch (error) {
+            logOnce('del-' + cldbid, '[DESC] Erro tirando "' + nickname + '" do Sem Descricao: ' + (error.message || error));
+          }
         }
         warnedAt.delete(cldbid);
         continue;
       }
 
-      // Sem descrição: marca no grupo.
-      if (!noDescMembers.has(cldbid)) {
+      if (!markerMembers.has(cldbid)) {
         try {
-          await teamspeak.serverGroupAddClient(cldbid, noDescSgid);
-        } catch (_) {}
+          await teamspeak.serverGroupAddClient(cldbid, markerSgid);
+          errorLogged.delete('add-' + cldbid);
+        } catch (error) {
+          logOnce('add-' + cldbid, '[DESC] Erro colocando "' + nickname + '" no Sem Descricao: ' + (error.message || error));
+        }
       }
 
-      const since = warnedAt.get(cldbid);
-      if (!since) {
-        try {
-          await client.poke(POKE_MSG);
-        } catch (_) {}
-        try {
-          await client.message(PM_MSG);
-        } catch (_) {}
-        warnedAt.set(cldbid, Date.now());
-        console.log('[DESC] Avisei "' + nickname + '" (cldbid ' + cldbid + ') que está sem descrição.');
+      if (action === 'warn') {
+        let delivered = false;
+        try { await client.poke(POKE_MSG); delivered = true; } catch (_) {}
+        try { await client.message(PM_MSG); delivered = true; } catch (_) {}
+        if (delivered) {
+          warnedAt.set(cldbid, Date.now());
+          console.log('[DESC] Avisei "' + nickname + '" (cldbid ' + cldbid + ') que está sem descrição.');
+        } else {
+          logOnce('warn-' + cldbid, '[DESC] Não consegui avisar "' + nickname + '" (poke e PM falharam) — tento no próximo ciclo, sem kickar sem aviso.');
+        }
         continue;
       }
 
-      if (Date.now() - since >= KICK_AFTER_MINUTES * 60 * 1000) {
+      if (action === 'kick') {
         try {
           await teamspeak.clientKick(clid, 5, KICK_REASON);
           console.log('[DESC] Kickei "' + nickname + '" (cldbid ' + cldbid + ') — ' + KICK_AFTER_MINUTES + ' min sem descrição.');
-        } catch (e) {
-          console.error('[DESC] Erro kickando cldbid ' + cldbid + ':', e.message || e);
+          warnedAt.delete(cldbid);
+          errorLogged.delete('kick-' + cldbid);
+        } catch (error) {
+          logOnce('kick-' + cldbid, '[DESC] Erro kickando "' + nickname + '": ' + (error.message || error));
         }
-        warnedAt.delete(cldbid);
       }
     }
 
-    // Limpa avisos de quem saiu do servidor — ao voltar, o ciclo
-    // recomeça do aviso, nunca do kick direto.
     for (const cldbid of [...warnedAt.keys()]) {
       if (!onlineDbids.has(cldbid)) warnedAt.delete(cldbid);
     }
   } catch (error) {
-    console.error('[DESC] Erro no verificador:', error.message || error);
+    console.error('[DESC] Erro no verificador (tento de novo no próximo ciclo):', error.message || error);
+  } finally {
+    cycleRunning = false;
   }
 }
 
 export function startDescriptionChecker(teamspeak) {
   if (checkerStarted || !teamspeak) return;
   checkerStarted = true;
-
-  // Resolve os grupos de staff por nome no cache do TS3.
-  for (const name of STAFF_GROUP_NAMES) {
-    try {
-      const id = getGroupId(name);
-      if (id != null) staffSgids.add(Number(id));
-    } catch (_) {}
-  }
-  if (staffSgids.size === 0) {
-    console.log('[DESC] Aviso: nenhum grupo de staff resolvido por nome — ninguém será isento. Confira os nomes dos grupos no TS Rubinot.');
-  } else {
-    console.log('[DESC] Grupos de staff resolvidos (sgids isentos): ' + [...staffSgids].join(', '));
-  }
-
-  // Grupo marcador "Sem Descricao" (também pelo cache, por nome).
-  try {
-    noDescSgid = getGroupId(NO_DESC_GROUP_NAME);
-  } catch (_) {
-    noDescSgid = null;
-  }
-  if (!noDescSgid) {
-    console.error('[DESC] Grupo "' + NO_DESC_GROUP_NAME + '" não achado — verificador desligado. Crie o grupo no TS Rubinot e reinicie o bot.');
-    return;
-  }
   console.log('[DESC] Verificador de descrição iniciado (aviso + kick após ' + KICK_AFTER_MINUTES + ' min, a cada 1 min).');
   checkDescriptions(teamspeak);
   setInterval(() => checkDescriptions(teamspeak), CHECK_EVERY_MS);

@@ -2,7 +2,7 @@ const axios = require('axios');
 
 const CHARACTER_NAME = process.argv[2] || 'Bank Ediiin';
 const CHECK_EVERY_MS = 1000;
-const TIBIA_DATA_API_URL = 'https://api.tibiadata.com/v4/';
+const TIBIA_DATA_API_URL = 'https://api.tibiadata.com/v5/';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

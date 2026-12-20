@@ -12,7 +12,7 @@ import {
 export const ADMIN_GROUP_NAME = 'Bot Admin';
 export const MODERATOR_GROUP_NAME = 'Bot Moderator';
 
-export const BOT_NAME = 'Rubinot TS BOT';
+export const BOT_NAME = 'SPK | RubinOT';
 
 export const VOCATIONS_ICONS = {
   'http://forums.xenobot.net/images/icons/icon4.png': 'None',
@@ -27,7 +27,7 @@ export const INITIAL_CHANNELS = [{
   name: '[*cspacer]▂',
 }, {
   type: 'spacer',
-  name: '[cspacer]* * * Rubinot TS BOT * * *',
+  name: '[cspacer]* * * SPK | RubinOT * * *',
 }, {
   type: 'spacer',
   name: '[*cspacer]▂▂',

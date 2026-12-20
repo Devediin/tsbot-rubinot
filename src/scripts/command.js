@@ -1,7 +1,7 @@
 import moment from 'moment';
 import { canDo } from '../utils/permissions';
 import { formatHelpMessage } from '../utils/help';
-import { displayHuntedText } from '../utils/listChannels.js';
+import { buildDeclaredScan, displayHuntedText, getDescriptionOwners } from '../utils/listChannels.js';
 import { isUserServerAdmin } from './server-groups';
 import { BOT_NAME, COMMANDS_MAP } from '../utils/constants';
 import { parseLootSession } from '../utils/lootSplit';
@@ -137,6 +137,373 @@ const getVocEmoji = (vocation = '') => {
   return '❔';
 };
 
+/* SCAN (staff, só PM) */
+// Tipo "quem é quem" só com o que dá pra provar: Main/Makers que o
+// próprio cliente declarou no TS (todos os clients, não só online)
+// + cadastro/histórico que o bot já tem + confirmação do char.
+// Sem declaração = "sem vínculo confirmado". Possível só aparece
+// com evidência forte de cadastro antigo, rotulado NÃO CONFIRMADO,
+// e nada aqui afirma mesma conta nem infere por guild/nick/horário.
+export const SCAN_USAGE = '🔎 Uso: [b]!scan NomeDoChar[/b] (staff, só por PM)';
+
+const scanDisplay = (value) => String(value || '')
+  .replace(/[\[\]]/g, '')
+  .replace(/\s+/g, ' ')
+  .trim();
+
+export function parseScanInput(rawInput) {
+  const name = String(rawInput || '').replace(/\s+/g, ' ').trim();
+  if (!name) return { ok: false, reason: 'empty' };
+  if (name.length < 2 || name.length > 29 || !/^[\p{L}][\p{L} '-]*$/u.test(name)) {
+    return { ok: false, reason: 'invalid', name };
+  }
+  return { ok: true, name };
+}
+
+// Staff do !scan = mesmo critério dos comandos admin deste arquivo:
+// Server Admin ou Bot Admin/Bot Moderator. Leader/Movedor não entram.
+export function isScanStaff({ dbUserGroups = [], isServerAdmin = false } = {}) {
+  if (isServerAdmin) return true;
+  return (dbUserGroups || []).some(
+    (group) => group && (group.name === 'Bot Admin' || group.name === 'Bot Moderator')
+  );
+}
+
+const scanListLabel = (type) => {
+  if (type === 'friend') return 'Friend';
+  if (type === 'enemy') return 'Hunted';
+  return type ? scanDisplay(type) : null;
+};
+
+const scanOnlineLabel = (isOnline) => {
+  if (isOnline === true) return '🟢 online';
+  if (isOnline === false) return '⚫ offline';
+  return '❔ online desconhecido';
+};
+
+export function formatScanReport(report = {}) {
+  const name = scanDisplay(report.canonicalName || report.query || '');
+  const lines = [`🔎 [b]SCAN — ${name}[/b] [staff]`];
+
+  if (report.charStatus === 'confirmed' && report.info) {
+    const parts = [`Level ${report.info.level}`, scanDisplay(report.info.vocation)];
+    if (report.info.residence) parts.push(`🏰 ${scanDisplay(report.info.residence)}`);
+    if (report.info.guild) parts.push(`Guild: ${scanDisplay(report.info.guild)}`);
+    lines.push(`👤 ${parts.filter(Boolean).join(' • ')}`);
+  } else if (report.charStatus === 'not-found') {
+    lines.push('❌ Char não encontrado na consulta agora — declaração abaixo, se houver, pode ser antiga ou nome errado.');
+  } else {
+    lines.push('❔ Não consegui confirmar o char agora — o resto é só o que o bot já tinha registrado.');
+  }
+
+  if (report.trackerKnown && report.tracker) {
+    if (report.tracker.isOnline) {
+      const minutes = Number(report.tracker.onlineMinutes) || 0;
+      const today = Math.floor(minutes / 60) > 0
+        ? `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+        : `${minutes}m`;
+      lines.push(`🟢 Online agora • hoje: ${today}`);
+    } else {
+      lines.push('⚫ Offline');
+    }
+  } else {
+    lines.push('❔ Sem registro de online no bot');
+  }
+
+  if (!report.dbKnown) {
+    lines.push('📋 Lista do bot: não consegui consultar agora');
+  } else if (report.listType) {
+    lines.push(`📋 Lista do bot: [b]${scanListLabel(report.listType)}[/b]`);
+  } else {
+    lines.push('📋 Lista do bot: não cadastrado');
+  }
+
+  const declaredOwners = report.declaredOwners || [];
+  lines.push('');
+  if (!report.declaredKnown) {
+    lines.push('⚠️ Não consegui ler as declarações agora — vínculo não confirmado nem descartado.');
+  } else if (declaredOwners.length === 0) {
+    lines.push(report.declaredComplete
+      ? 'Sem vínculo confirmado.'
+      : 'Sem vínculo confirmado no que consegui ler (leitura parcial — pode existir declaração que não li).');
+  } else {
+    lines.push('[b]Vínculo declarado[/b] [confiança: o que está declarado]');
+    for (const owner of declaredOwners.slice(0, 5)) {
+      const roleLabel = owner.role === 'main' ? 'Main' : 'Maker';
+      lines.push(`• Cliente [b]${scanDisplay(owner.nickname)}[/b]${owner.onlineTs ? ' (online no TS)' : ''} — ${name} é o ${roleLabel} declarado`);
+      if (owner.main) lines.push(`  Main: ${scanDisplay(owner.main)}`);
+      if (owner.makers && owner.makers.length > 0) {
+        lines.push(`  Makers: ${owner.makers.slice(0, 20).map(scanDisplay).join(', ')}${owner.makers.length > 20 ? ` … e mais ${owner.makers.length - 20}` : ''}`);
+      }
+    }
+    if (declaredOwners.length > 5) lines.push(`… e mais ${declaredOwners.length - 5} cliente(s) declarando esse char.`);
+    if (declaredOwners.length > 1) {
+      lines.push('⚠️ Mais de um cliente declarou esse char — conferir; não dá pra afirmar quem é o dono.');
+    }
+    if (report.corroborated) {
+      lines.push('✅ O cadastro do bot confere com essa declaração.');
+    }
+    const linked = report.linked || [];
+    if (linked.length === 0) {
+      lines.push('Nenhum outro char na mesma declaração.');
+    } else {
+      lines.push('[b]Chars da mesma declaração[/b]');
+      for (const char of linked.slice(0, 20)) {
+        const bits = [char.role === 'main' ? 'Main' : 'Maker'];
+        const listLabel = scanListLabel(char.listType);
+        if (listLabel) bits.push(listLabel);
+        bits.push(scanOnlineLabel(char.isOnline));
+        lines.push(`• ${scanDisplay(char.name)} — ${bits.join(' • ')}`);
+      }
+      if (linked.length > 20) lines.push(`… e mais ${linked.length - 20} char(s) na declaração.`);
+    }
+  }
+
+  const possibleNames = report.possibleNames || [];
+  if (possibleNames.length > 0) {
+    lines.push('');
+    lines.push('[b]Possível vínculo[/b] [NÃO CONFIRMADO]');
+    lines.push(`• ${possibleNames.slice(0, 20).map(scanDisplay).join(', ')}${possibleNames.length > 20 ? ` … e mais ${possibleNames.length - 20}` : ''}`);
+    lines.push('Já estiveram no mesmo cadastro que esse char; pode estar desatualizado e não prova mesma conta.');
+  }
+
+  lines.push('');
+  lines.push('ℹ️ Declaração não prova posse nem mesma conta. Nada aqui é inferido por guild, nick ou horário.');
+  return lines.join('\n');
+}
+
+export function createScanHandler({
+  getOwners,
+  getCharacterInfo,
+  findDbByNames,
+  findDbBySourceCldbid,
+  getTracker,
+  checkServerAdmin,
+  logger = console,
+} = {}) {
+  return async function handleScanCommand({
+    teamspeak,
+    reply,
+    rawInput = '',
+    targetmode,
+    dbUserGroups = [],
+    parsedServerGroups = [],
+  } = {}) {
+    // Só por PM: em canal/servidor, orienta sem mostrar dado nenhum.
+    // A resposta sai sempre pelo reply privado do invoker.
+    if (targetmode !== undefined && targetmode !== null && Number(targetmode) !== 1) {
+      return reply('🔎 O [b]!scan[/b] é só por PM: clica no meu nome e manda [b]!scan NomeDoChar[/b] no privado.');
+    }
+
+    let isServerAdmin = false;
+    try {
+      isServerAdmin = checkServerAdmin
+        ? Boolean(await checkServerAdmin(teamspeak, parsedServerGroups))
+        : false;
+    } catch (error) {
+      logger.error('[SCAN] Erro checando Server Admin:', error.message || error);
+    }
+    if (!isScanStaff({ dbUserGroups, isServerAdmin })) {
+      return reply('❌ Só staff pode usar o !scan.');
+    }
+
+    const parsed = parseScanInput(rawInput);
+    if (!parsed.ok) {
+      return reply(parsed.reason === 'invalid'
+        ? `❌ Nome inválido. Confira o nome exato do char.\n${SCAN_USAGE}`
+        : SCAN_USAGE);
+    }
+
+    // Confirma o char; falha de consulta não vira "não existe".
+    let charStatus = 'unconfirmed';
+    let canonicalName = parsed.name;
+    let info = null;
+    try {
+      const raw = await getCharacterInfo(parsed.name);
+      const rawInfo = (raw && raw.info) || raw || {};
+      const level = Number(rawInfo.level);
+      const vocation = String(rawInfo.vocation || '').trim();
+      const exists = Number.isFinite(level) && level > 0
+        && vocation && vocation.toLowerCase() !== 'none';
+      const exactName = String(rawInfo.name || '').trim().toLowerCase() === parsed.name.toLowerCase();
+      if (exists && exactName) {
+        charStatus = 'confirmed';
+        canonicalName = String(rawInfo.name).trim();
+        info = {
+          level,
+          vocation,
+          residence: String(rawInfo.residence || '').trim(),
+          guild: typeof rawInfo.guild === 'string'
+            ? rawInfo.guild
+            : (rawInfo.guild && rawInfo.guild.name ? String(rawInfo.guild.name) : ''),
+        };
+      } else if (!exists) {
+        charStatus = 'not-found';
+      }
+    } catch (error) {
+      logger.error('[SCAN] Consulta do char falhou:', error.message || error);
+    }
+
+    // Declarações de todos os clients do TS.
+    let declaredKnown = false;
+    let declaredComplete = false;
+    let declaredOwners = [];
+    let linkedNames = [];
+    try {
+      const result = await getOwners(teamspeak);
+      declaredKnown = true;
+      declaredComplete = Boolean(result && result.complete);
+      const scan = buildDeclaredScan((result && result.owners) || [], canonicalName);
+      declaredOwners = scan.declaredOwners;
+      linkedNames = scan.linkedNames;
+    } catch (error) {
+      logger.error('[SCAN] Leitura das declarações falhou:', error.message || error);
+    }
+
+    // Cadastro que o bot já tem (lista + origem do auto-registro).
+    let dbKnown = false;
+    const dbByLowerName = new Map();
+    try {
+      const records = await findDbByNames([canonicalName, ...linkedNames]);
+      dbKnown = true;
+      for (const record of records || []) {
+        const key = String(record.characterName || '').trim().toLowerCase();
+        if (key && !dbByLowerName.has(key)) dbByLowerName.set(key, record);
+      }
+    } catch (error) {
+      logger.error('[SCAN] Consulta ao cadastro falhou:', error.message || error);
+    }
+    const scannedRecord = dbByLowerName.get(canonicalName.toLowerCase()) || null;
+
+    // Possível só com evidência forte: chars que já estiveram no
+    // mesmo cadastro (mesma origem de auto-registro) e hoje não
+    // estão na declaração. Rotulado, nunca afirmado.
+    const possibleByKey = new Map();
+    let corroborated = false;
+    if (dbKnown && typeof findDbBySourceCldbid === 'function') {
+      const cldbids = new Set();
+      if (scannedRecord && scannedRecord.sourceTsCldbid) {
+        cldbids.add(Number(scannedRecord.sourceTsCldbid));
+      }
+      for (const owner of declaredOwners.slice(0, 5)) {
+        if (owner.cldbid) cldbids.add(Number(owner.cldbid));
+      }
+      if (scannedRecord && scannedRecord.sourceTsCldbid
+        && declaredOwners.some((owner) => owner.cldbid === Number(scannedRecord.sourceTsCldbid))) {
+        corroborated = true;
+      }
+      const excluded = new Set([
+        canonicalName.toLowerCase(),
+        ...linkedNames.map((name) => name.toLowerCase()),
+      ]);
+      for (const cldbid of cldbids) {
+        try {
+          const records = await findDbBySourceCldbid(cldbid);
+          for (const record of records || []) {
+            const recordName = String(record.characterName || '').trim();
+            const key = recordName.toLowerCase();
+            if (recordName && !excluded.has(key) && !possibleByKey.has(key)) {
+              possibleByKey.set(key, recordName);
+            }
+          }
+        } catch (error) {
+          logger.error('[SCAN] Consulta ao histórico de cadastro falhou:', error.message || error);
+        }
+      }
+    }
+
+    // Online pelo tracker que o bot já mantém; sem registro não é
+    // "offline", é desconhecido.
+    const readTracker = async (name) => {
+      try {
+        const tracker = await getTracker(name);
+        if (!tracker) return null;
+        return {
+          isOnline: Boolean(tracker.isOnline),
+          onlineMinutes: tracker.isOnline ? getOnlineMinutes(tracker.firstSeenOnline) : 0,
+        };
+      } catch (error) {
+        logger.error('[SCAN] Tracker falhou pra "' + name + '":', error.message || error);
+        return null;
+      }
+    };
+    const tracker = await readTracker(canonicalName);
+
+    const roleByLowerName = new Map();
+    for (const owner of declaredOwners) {
+      if (owner.main && !roleByLowerName.has(owner.main.toLowerCase())) {
+        roleByLowerName.set(owner.main.toLowerCase(), 'main');
+      }
+      for (const maker of owner.makers || []) {
+        if (!roleByLowerName.has(maker.toLowerCase())) {
+          roleByLowerName.set(maker.toLowerCase(), 'maker');
+        }
+      }
+    }
+    const linked = [];
+    for (const name of linkedNames.slice(0, 20)) {
+      const record = dbByLowerName.get(name.toLowerCase()) || null;
+      const linkedTracker = await readTracker(name);
+      linked.push({
+        name,
+        role: roleByLowerName.get(name.toLowerCase()) || 'maker',
+        listType: record ? record.type : null,
+        isOnline: linkedTracker ? linkedTracker.isOnline : null,
+      });
+    }
+    // Acima do teto de leitura, entra sem status em vez de sumir.
+    for (const name of linkedNames.slice(20)) {
+      const record = dbByLowerName.get(name.toLowerCase()) || null;
+      linked.push({
+        name,
+        role: roleByLowerName.get(name.toLowerCase()) || 'maker',
+        listType: record ? record.type : null,
+        isOnline: null,
+      });
+    }
+
+    return reply(formatScanReport({
+      query: parsed.name,
+      canonicalName,
+      charStatus,
+      info,
+      trackerKnown: tracker !== null,
+      tracker,
+      dbKnown,
+      listType: scannedRecord ? scannedRecord.type : null,
+      declaredKnown,
+      declaredComplete,
+      declaredOwners,
+      linked,
+      possibleNames: [...possibleByKey.values()],
+      corroborated,
+    }));
+  };
+}
+
+const escapeScanRegex = (str) => String(str).replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+
+const findDbCharactersByNames = async (names = []) => {
+  const clean = [...new Set((names || []).map((name) => String(name || '').trim()).filter(Boolean))];
+  if (clean.length === 0) return [];
+  const regex = new RegExp('^(' + clean.map(escapeScanRegex).join('|') + ')$', 'i');
+  return Characters.find({ characterName: regex }).lean();
+};
+
+const findDbCharactersBySourceCldbid = async (cldbid) => {
+  if (!cldbid) return [];
+  return Characters.find({ sourceTsCldbid: Number(cldbid) }).lean();
+};
+
+const handleScanCommand = createScanHandler({
+  getOwners: (teamspeak) => getDescriptionOwners(teamspeak),
+  getCharacterInfo: (name) => tibiaAPI.getCharacterInformation(name),
+  findDbByNames: findDbCharactersByNames,
+  findDbBySourceCldbid: findDbCharactersBySourceCldbid,
+  getTracker: (name) => getOnlineTrackerByName(name),
+  checkServerAdmin: (teamspeak, groups) => isUserServerAdmin(teamspeak, groups),
+});
+
 export const proceesCommand = async (event = {}, teamspeak) => {
   const { msg, invoker, targetmode } = event;
   const { propcache } = invoker;
@@ -220,6 +587,19 @@ ${killers.map(k => `• ${k}`).join('\n')}`
         parsedServerGroups,
         rawInput,
         targetmode,
+      });
+    }
+
+    /* SCAN (staff, só PM) */
+    if (command.toLowerCase() === '!scan') {
+      const rawInput = String(msg || '').trim().replace(/^!scan\b/i, '').trim();
+      return handleScanCommand({
+        teamspeak,
+        reply: (message) => invoker.message(message),
+        rawInput,
+        targetmode,
+        dbUserGroups,
+        parsedServerGroups,
       });
     }
 

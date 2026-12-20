@@ -102,7 +102,7 @@ const QUERY_METHODS = [
 ];
 const TARGET_SERVER_NAME = 'RubinOT';
 const TARGET_ENTRY_CHANNEL_NAME = 'RubinOT';
-const WELCOME_DESC = '[b]Bem-vindo ao TS do Rubinot![/b]\n\nEste é o canal de entrada. Pra ver o resto do servidor e entrar nos canais de voz, você precisa ser registrado.\n\nMande por PM pro RubinotBot: [b]!desc NomeDoSeuChar[/b] (com makers: [b]!desc NomeDoChar, Maker1, Maker2[/b]). O bot valida no Rubinot e coloca a descrição pra você.\n\nDepois peça registro ou visitante a um Leader ou Admin.';
+const WELCOME_DESC = '[b]Bem-vindo ao TS do Rubinot![/b]\n\nEste é o canal de entrada. Pra ver o resto do servidor e entrar nos canais de voz, você precisa ser registrado.\n\nMande por PM pro SPK | RubinOT: [b]!desc NomeDoSeuChar[/b] (com makers: [b]!desc NomeDoChar, Maker1, Maker2[/b]). O bot valida no Rubinot e coloca a descrição pra você.\n\nDepois peça registro ou visitante a um Leader ou Admin.';
 
 const MODIFY_SUFFIXES = [
   'modify_name', 'modify_welcomemessage', 'modify_maxclients',
@@ -323,7 +323,7 @@ export function friendlyQueryError(error, label) {
 
   let message = null;
   if (error && error.code === 'QUERY_TIMEOUT') {
-    message = 'Timeout de ' + Math.round(QUERY_TIMEOUT_MS / 1000) + 's em "' + action + '": a chamada ficou sem resposta. Pode ser ban de flood do ServerQuery OU uma chamada específica travada/sem resposta — só pelo timeout não dá pra afirmar. Pare aqui e NÃO rode de novo em seguida. Primeiro confira se o RubinotBot continua conectado e atualizando os canais: se o bot estiver normal, NÃO reinicie o container só por isso, me mande esta saída. Se o bot também caiu ou ficou mudo, aí sim trate como provável flood: aguarde o ban expirar ou reinicie o container ts3-rubinot, confira a allowlist do IP de origem e só depois tente outra vez.';
+    message = 'Timeout de ' + Math.round(QUERY_TIMEOUT_MS / 1000) + 's em "' + action + '": a chamada ficou sem resposta. Pode ser ban de flood do ServerQuery OU uma chamada específica travada/sem resposta — só pelo timeout não dá pra afirmar. Pare aqui e NÃO rode de novo em seguida. Primeiro confira se o SPK | RubinOT continua conectado e atualizando os canais: se o bot estiver normal, NÃO reinicie o container só por isso, me mande esta saída. Se o bot também caiu ou ficou mudo, aí sim trate como provável flood: aguarde o ban expirar ou reinicie o container ts3-rubinot, confira a allowlist do IP de origem e só depois tente outra vez.';
   } else if (isFloodError(error)) {
     message = 'Provável ban de flood do ServerQuery em "' + action + '" (' + queryErrorText(error) + '). Pare aqui: NÃO rode de novo em seguida. Aguarde o ban expirar ou reinicie o container ts3-rubinot, confira a allowlist do IP de origem e só depois tente outra vez.';
   } else if (/ECONNREFUSED|connection refused/i.test(queryErrorText(error))) {

@@ -38,6 +38,16 @@ Visitante: acesso temporário por 24h, sem ver Friends/Friends Makers/Hunteds/Ne
 
 `;
 
+  // !scan é staff e só por PM: só aparece no help de quem pode usar
+  // (Bot Admin/Bot Moderator aqui; Server Admin também pode usar).
+  const isScanStaff = (dbUserGroups || []).some(
+    ({ name }) => name === 'Bot Admin' || name === 'Bot Moderator'
+  );
+  if (isScanStaff) {
+    response += `[b]🛡️ STAFF (só por PM)[/b]\n`;
+    response += `!scan <nome> - Vínculos declarados do char (Main/Makers), com confiança rotulada. Ex: !scan NomeDoChar\n\n`;
+  }
+
   response += `[b]🔐 COM PERMISSÃO[/b]\n`;
 
   const availableCommands = Object.values(COMMANDS_MAP);
